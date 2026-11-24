@@ -1,0 +1,29 @@
+export function calendarQuarter(value) {
+  const match=String(value ?? '').match(/^(\d{4})-(0[1-9]|1[0-2])(?:-|$)/);
+  return match ? `${match[1]}-Q${Math.ceil(Number(match[2])/3)}` : '';
+}
+
+export function quarterMonths(value) {
+  const match=String(value ?? '').match(/^(\d{4})-Q([1-4])$/);
+  if (!match) return [];
+  const first=(Number(match[2])-1)*3+1;
+  return [first,first+1,first+2].map(month=>`${match[1]}-${String(month).padStart(2,'0')}`);
+}
+
+export function tasksRoute({quarter='', employeeKey='', employeeId=''}={}) {
+  const params=new URLSearchParams();
+  if (quarterMonths(quarter).length) {
+    const [year,part]=quarter.split('-Q');
+    params.set('year',year);
+    params.set('quarter',part);
+  }
+  if (employeeKey) params.set('employee_key',employeeKey);
+  if (employeeId) params.set('employee_id',employeeId);
+  return `tasks${params.size?`?${params}`:''}`;
+}
+
+export function parseTaskRoute(query) {
+  const params=new URLSearchParams(query);
+  const period=`${params.get('year')}-Q${params.get('quarter')}`;
+  return {quarter:quarterMonths(period).length?period:'',employeeKey:params.get('employee_key')||'',employeeId:params.get('employee_id')||''};
+}

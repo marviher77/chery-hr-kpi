@@ -1,0 +1,178 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { test } from 'node:test';
+import { createApp } from './server.mjs';
+import { createXlsx } from './xlsx.mjs';
+
+const month = '2026-12';
+const demoPassword = 'CheryDemo2026!';
+const managerKeys = { director:'000421', lead:'000422' };
+const taskList = employee => `/months/${month}/employees/${employee}/tasks/`;
+const taskPath = task => `${taskList(task.employee_key)}${task.task_key}/`;
+
+function client(app) {
+  const cookies = new Map();
+  let csrf;
+
+  async function send(path, { method='GET', body, form, tag, key } = {}) {
+    const headers = { host:'127.0.0.1', cookie:[...cookies].map(([name,value])=>`${name}=${value}`).join('; ') };
+    if (csrf && method!=='GET') headers['x-csrftoken'] = csrf;
+    if (tag) headers['if-match'] = tag;
+    if (key) headers['idempotency-key'] = key;
+    if (body!==undefined) headers['content-type'] = 'application/json';
+    const url = `/api/v1${path}`;
+    const request = new Request(`http://127.0.0.1${url}`, {
+      method, headers, body:form ?? (body===undefined ? undefined : JSON.stringify(body)),
+    });
+    const bytes = request.body ? Buffer.from(await request.arrayBuffer()) : null;
+    const input = Object.assign(Readable.from(bytes ? [bytes] : []), {
+      url, method, headers:Object.fromEntries(request.headers), socket:{remoteAddress:'127.0.0.1'},
+    });
+    return new Promise(resolve=>{
+      app.server.emit('request',input,{
+        headersSent:false,
+        writeHead(status,responseHeaders) { this.headersSent=true; this.status=status; this.headers=responseHeaders; },
+        end(payload) {
+          for (const cookie of [this.headers['Set-Cookie']].flat().filter(Boolean)) {
+            const pair = cookie.split(';')[0], separator = pair.indexOf('=');
+            cookies.set(pair.slice(0,separator),pair.slice(separator+1));
+          }
+          const data = payload ? JSON.parse(payload) : null;
+          if (data?.csrf_token) csrf = data.csrf_token;
+          resolve({status:this.status,data,tag:this.headers.ETag});
+        },
+      });
+    });
+  }
+
+  return { send, async login(role) {
+    expect(await send('/auth/csrf/'));
+    return expect(await send('/auth/login/',{method:'POST',body:{email:`${role}@chery.example`,password:demoPassword}})).data;
+  } };
+}
+
+function expect(response,status=200) {
+  assert.equal(response.status,status,JSON.stringify(response.data));
+  return response;
+}
+
+async function fixture(t) {
+  const app = createApp({demo:true,clock:()=>new Date('2026-11-23T06:00:00.000Z')});
+  t.after(()=>app.close());
+  const admin = client(app);
+  await admin.login('admin');
+  expect(await admin.send('/months/',{method:'POST',body:{month}}),201);
+  return { app, admin };
+}
+
+async function addTask(actor, employeeKey, title) {
+  const { tag } = expect(await actor.send(taskList(employeeKey)));
+  return expect(await actor.send(taskList(employeeKey),{
+    method:'POST',tag,body:{title,weight_pct:'25.00',value_target:'50',value_fact:'40'},
+  }),201).data;
+}
+
+async function changeTask(actor, task, value_fact) {
+  const path = taskPath(task);
+  const { tag } = expect(await actor.send(path));
+  return expect(await actor.send(path,{method:'PATCH',tag,body:{value_fact}})).data;
+}
+
+function importTasks(tasks, fact) {
+  const file = createXlsx([{
+    name:'Tasks',
+    headers:['month','employee_key','task_key','title','description','weight_pct','value_target','value_fact','completion_pct','row_version'],
+    rows:tasks.map(task=>[month,task.employee_key,task.task_key,task.title,task.description,task.weight_pct,task.value_target,fact,null,task.row_version]),
+    numeric:[5,6,7,8,9],
+  }]);
+  const form = new FormData();
+  form.set('kind','tasks');
+  form.set('schema_version','1.1');
+  form.set('file',new Blob([file]),'manager-tasks.xlsx');
+  return form;
+}
+
+test('Managers create and edit own tasks, and can edit subordinates at the right org level', async t=>{
+  const { app, admin } = await fixture(t);
+  const director = client(app), lead = client(app);
+  await director.login('director');
+  await lead.login('lead');
+  const ownOrg = expect(await admin.send(`/employees/${managerKeys.lead}/`)).data.org;
+  const otherTeam = expect(await admin.send('/org/teams/',{
+    method:'POST',body:{department_id:ownOrg.department_id,code:'MANAGER_QA',name:'Менеджеры развития'},
+  }),201).data;
+  const retailMember = '990001', otherTeamMember = '990002';
+  for (const [employee_key,team_id] of [[retailMember,ownOrg.team_id],[otherTeamMember,otherTeam.id]]) {
+    expect(await admin.send('/employees/',{
+      method:'POST',body:{employee_key,full_name:`Тестовый сотрудник ${employee_key}`,assignment:{team_id,category:'BUSINESS',effective_from:'2026-10-01'}},
+    }),201);
+  }
+  const sameTeam = await addTask(admin,retailMember,'Задача сотрудника отдела');
+  const sameDepartment = await addTask(admin,otherTeamMember,'Задача в другом отделе департамента');
+  const differentDepartment = await addTask(admin,'000423','Задача другого департамента');
+  const differentBrand = await addTask(admin,'000431','Задача другого бренда');
+
+  const ownTasks = {};
+  for (const [role,actor,subordinate] of [['director',director,sameDepartment],['lead',lead,sameTeam]]) {
+    const employee = managerKeys[role];
+    const { data:{results:targets} } = expect(await actor.send(`/months/${month}/upload-targets/`));
+    assert.equal(targets.find(row=>row.employee_key===employee)?.can_edit,true);
+    assert.equal(targets.find(row=>row.employee_key===subordinate.employee_key)?.can_edit,true);
+    assert.ok(!targets.some(row=>row.employee_key===differentBrand.employee_key));
+    const task = await addTask(actor,employee,`Собственная задача ${role}`);
+    assert.equal(task.can_edit,true);
+    assert.equal(expect(await actor.send(taskPath(task))).data.can_edit,true);
+    assert.equal(expect(await actor.send(taskList(employee))).data.results[0].can_edit,true);
+    ownTasks[role] = await changeTask(actor,task,'60');
+    assert.equal(ownTasks[role].contribution_pct,'30.00');
+    assert.equal((await changeTask(actor,subordinate,'55')).value_fact,'55');
+  }
+
+  assert.equal(expect(await lead.send(taskPath(ownTasks.director))).data.can_edit,false);
+  for (const [actor,task] of [[lead,ownTasks.director],[lead,sameDepartment],[director,differentDepartment],[director,differentBrand]]) {
+    const path = taskPath(task);
+    const { data:before, tag } = expect(await admin.send(path));
+    const rejected = await actor.send(path,{method:'PATCH',tag,body:{value_fact:'500'}});
+    assert.ok([403,404].includes(rejected.status),JSON.stringify(rejected.data));
+    assert.equal(expect(await admin.send(path)).data.value_fact,before.value_fact);
+  }
+
+  for (const [role,actor] of [['director',director],['lead',lead]]) {
+    const task = ownTasks[role];
+    const draft = expect(await actor.send('/workbooks/imports/',{
+      method:'POST',form:importTasks([task],'65'),key:randomUUID(),
+    }),202);
+    assert.equal(draft.data.status,'READY');
+    assert.equal(expect(await actor.send(taskPath(task))).data.value_fact,'60');
+    const committed = expect(await actor.send(`/workbooks/imports/${draft.data.id}/commit/`,{method:'POST',tag:draft.tag,body:{}}));
+    assert.equal(committed.data.status,'COMMITTED');
+    const updated = expect(await actor.send(taskPath(task))).data;
+    assert.equal(updated.value_fact,'65');
+    assert.equal(updated.contribution_pct,'32.50');
+  }
+});
+
+test('View-only managers can read their own tasks and cannot create, edit, or import them', async t=>{
+  const { app, admin } = await fixture(t);
+  for (const [role,employee] of Object.entries(managerKeys)) {
+    const actor = client(app);
+    const user = await actor.login(role);
+    const position = expect(await admin.send(`/employees/${employee}/`)).data.org;
+    const viewScope = role==='director' ? { department_id:position.department_id } : { team_id:position.team_id };
+    const userPath = `/users/${user.id}/`;
+    const { tag:userTag } = expect(await admin.send(userPath));
+    expect(await admin.send(userPath,{method:'PATCH',tag:userTag,body:{view_scopes:[viewScope],upload_scopes:[]}}));
+    await actor.login(role);
+    const task = await addTask(admin,employee,`Задача только для просмотра ${role}`);
+    const path = taskPath(task);
+    const { data, tag } = expect(await actor.send(path));
+    assert.equal(data.can_edit,false);
+    expect(await actor.send(`/months/${month}/upload-targets/`),403);
+    const { tag:listTag } = expect(await actor.send(taskList(employee)));
+    expect(await actor.send(taskList(employee),{method:'POST',tag:listTag,body:{title:'Недоступная задача',weight_pct:'10',value_target:'5',value_fact:'2'}}),403);
+    expect(await actor.send(path,{method:'PATCH',tag,body:{value_fact:'300'}}),403);
+    expect(await actor.send('/workbooks/imports/',{method:'POST',form:importTasks([task],'65'),key:randomUUID()}),403);
+    assert.equal(expect(await admin.send(path)).data.value_fact,'40');
+  }
+});

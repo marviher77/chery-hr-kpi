@@ -1,0 +1,4 @@
+.language-switch { flex: 0 0 auto }
+.language-switch button { padding-inline: 7px }
+.auth-main { position: relative; padding-top: 60px }
+.auth-language { position: absolute; top: 15px; right: clamp(12px, 3vw, 30px) }
