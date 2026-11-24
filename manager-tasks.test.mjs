@@ -46,9 +46,9 @@ function client(app) {
     });
   }
 
-  return { send, async login(role) {
+  return { send, async login(role,password=demoPassword) {
     expect(await send('/auth/csrf/'));
-    return expect(await send('/auth/login/',{method:'POST',body:{email:`${role}@chery.example`,password:demoPassword}})).data;
+    return expect(await send('/auth/login/',{method:'POST',body:{email:`${role}@test.ru`,password}})).data;
   } };
 }
 
@@ -105,7 +105,7 @@ test('Managers create and edit own tasks, and can edit subordinates at the right
   const retailMember = '990001', otherTeamMember = '990002';
   for (const [employee_key,team_id] of [[retailMember,ownOrg.team_id],[otherTeamMember,otherTeam.id]]) {
     expect(await admin.send('/employees/',{
-      method:'POST',body:{employee_key,full_name:`Тестовый сотрудник ${employee_key}`,assignment:{team_id,category:'BUSINESS',effective_from:'2026-10-01'}},
+      method:'POST',body:{employee_key,full_name:`Тестовый сотрудник ${employee_key}`,position:'Sales Specialist',assignment:{team_id,category:'BUSINESS',effective_from:'2026-10-01'}},
     }),201);
   }
   const sameTeam = await addTask(admin,retailMember,'Задача сотрудника отдела');
@@ -175,4 +175,68 @@ test('View-only managers can read their own tasks and cannot create, edit, or im
     expect(await actor.send('/workbooks/imports/',{method:'POST',form:importTasks([task],'65'),key:randomUUID()}),403);
     assert.equal(expect(await admin.send(path)).data.value_fact,'40');
   }
+});
+
+test('Employees can read and edit only their own existing open tasks', async t=>{
+  const { app, admin } = await fixture(t);
+  const ownKey='000432';
+  const colleagueKey='000431';
+  const employeeRecord=expect(await admin.send(`/employees/${ownKey}/`)).data;
+  const colleague=expect(await admin.send(`/employees/${colleagueKey}/`)).data;
+  assert.equal(employeeRecord.org.team_id,colleague.org.team_id);
+  const body={email:'employee-test@test.ru',role:'EMPLOYEE'};
+  expect(await admin.send('/users/',{method:'POST',body}),409);
+  const account=expect(await admin.send('/users/',{method:'POST',body:{...body,employee_id:employeeRecord.id}}),201).data;
+  assert.equal(account.employee_key,ownKey);
+
+  const invite=expect(await admin.send(`/users/${account.id}/invite/`,{method:'POST'}),201).data;
+  const actor=client(app);
+  const password='PersonalAccess2026!';
+  expect(await actor.send('/auth/csrf/'));
+  expect(await actor.send('/auth/password/activate/',{method:'POST',body:{token:new URL(invite.url).hash.slice(1),new_password:password}}),204);
+  await actor.login('employee-test',password);
+  assert.equal(expect(await actor.send('/auth/me/')).data.employee_key,ownKey);
+
+  const own=await addTask(admin,ownKey,'Employee’s own task');
+  const other=await addTask(admin,colleagueKey,'Colleague’s task');
+  const { data:list }=expect(await actor.send(`/tasks/?month=${month}&include_employee_totals=true`));
+  assert.equal(list.count,1);
+  assert.equal(list.results[0].task_key,own.task_key);
+  assert.deepEqual(list.results[0].employee_totals,{total_weight_pct:'25.00',kpi_pct:'20.00'});
+  assert.equal(expect(await actor.send(`/tasks/?month=${month}&employee_key=${colleagueKey}`)).data.count,0);
+  expect(await actor.send(taskPath(other)),404);
+  expect(await actor.send(taskList(colleagueKey)),404);
+  expect(await actor.send(taskPath(other),{method:'PATCH',tag:'"1"',body:{value_fact:'90'}}),404);
+
+  const {tag}=expect(await actor.send(taskPath(own)));
+  const changed=expect(await actor.send(taskPath(own),{method:'PATCH',tag,body:{value_fact:'60'}})).data;
+  assert.equal(changed.contribution_pct,'30.00');
+  expect(await actor.send(taskPath(own),{method:'PATCH',tag,body:{value_fact:'65'}}),412);
+  expect(await actor.send(taskList(ownKey),{method:'POST',body:{title:'New task',weight_pct:'10'}}),403);
+  expect(await actor.send(taskList(ownKey),{method:'PATCH',body:{weights:[{task_key:own.task_key,weight_pct:'35'}]}}),403);
+  expect(await actor.send(taskPath(own),{method:'DELETE'}),403);
+  expect(await actor.send('/workbooks/imports/',{method:'POST',form:importTasks([own],'65'),key:randomUUID()}),403);
+  for (const path of ['/employees/','/org/brands/','/users/','/audit-events/','/quarters/',
+    `/reports/monthly/?month=${month}`,`/months/${month}/employees/${ownKey}/`]) {
+    expect(await actor.send(path),403);
+  }
+  expect(await admin.send('/months/',{method:'POST',body:{month:'2027-01'}}),201);
+  assert.ok(!expect(await actor.send('/months/')).data.results.some(row=>row.month==='2027-01'));
+
+  for (const task of [own,other,await addTask(admin,'000433','Third employee task')]) {
+    const taskTag=expect(await admin.send(taskPath(task))).tag;
+    expect(await admin.send(taskPath(task),{method:'PATCH',tag:taskTag,body:{weight_pct:'100.00'}}));
+  }
+  const brand_id=employeeRecord.org.brand_id;
+  const ready=expect(await admin.send(`/months/${month}/readiness/?brand_id=${brand_id}`));
+  const exported=expect(await admin.send('/workbooks/exports/',{method:'POST',tag:ready.tag,key:randomUUID(),
+    body:{kind:'summary',approval:true,month,brand_id}}),202).data;
+  expect(await admin.send(`/months/${month}/lock/`,{method:'POST',tag:ready.tag,
+    body:{brand_id,approval_export_id:exported.id,approval_date:'2026-12-31'}}));
+  assert.equal(expect(await actor.send(taskPath(own))).data.can_edit,false);
+  expect(await actor.send(taskPath(own),{method:'PATCH',body:{value_fact:'90'}}),409);
+  assert.equal(expect(await actor.send('/months/')).data.results.find(row=>row.month===month).status,'LOCKED');
+  expect(await actor.send(taskPath(other)),404);
+  expect(await actor.send('/auth/logout/',{method:'POST'}),204);
+  expect(await actor.send('/auth/me/'),401);
 });

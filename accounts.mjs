@@ -1,15 +1,19 @@
-import { randomBytes, scryptSync } from 'node:crypto';
+import { randomBytes, scrypt, scryptSync } from 'node:crypto';
+import { promisify } from 'node:util';
 import { installAccess } from './access.mjs';
 
-const roles = ['ADMIN','HR','DIRECTOR','TEAM_LEAD'];
-const mockDomain = 'chery.example';
+const roles = ['ADMIN','HR','DIRECTOR','TEAM_LEAD','EMPLOYEE'];
+const mockDomain = 'test.ru';
 const mockPassword = 'CheryDemo2026!';
 const fixedDummy = '137f8084e89d7d1e50e92e375ced1b33';
 const normalize = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
 const emailValid = value => value.length <= 254 && /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(value);
-const allowlist = (value, demo) => new Set((demo ? mockDomain : value || '').split(',').map(normalize).filter(Boolean));
+const corporateDomains = 'chery.ru,onivesrus.ru,tenet.ru,atjrus.ru,esteo.ru,exeed.ru,jeland.ru,omoda.ru';
+const allowlist = (value, demo) => new Set((demo ? mockDomain : value || corporateDomains).split(',').map(normalize).filter(Boolean));
 const expiry = hours => new Date(Date.now()+hours*3600000).toISOString();
-const passwordHash = (password, salt = randomBytes(16).toString('hex')) => `${salt}:${scryptSync(password,salt,64).toString('hex')}`;
+const derivePassword = promisify(scrypt);
+const passwordHash = async (password, salt = randomBytes(16).toString('hex')) => `${salt}:${(await derivePassword(password,salt,64)).toString('hex')}`;
+const sharedNetworkLimit = 64;
 
 function passwordPolicy(api, password, email) {
   if (typeof password !== 'string' || password.length < 12 || password.length > 128 || !/[\p{L}]/u.test(password) || !/\d/.test(password) || (/^[^@]{4,}/.test(email) && password.toLowerCase().includes(email.split('@')[0]))) {
@@ -20,16 +24,20 @@ function passwordPolicy(api, password, email) {
 export function bootstrap(api, { demo, bootstrapEmail, bootstrapPassword, allowDomains }) {
   const base = ['JELAND','TENET','ESTEO','TENET PLUS'];
   api.tx(() => {
-    for (const name of base) api.run('INSERT OR IGNORE INTO brands(id,code,name) VALUES (?,?,?)',api.id(),name.replace(' ','_'),name);
+    if (demo || !api.get("SELECT value FROM settings WHERE key='prepared_workbook'")) {
+      for (const name of base) api.run('INSERT OR IGNORE INTO brands(id,code,name) VALUES (?,?,?)',api.id(),name.replace(' ','_'),name);
+    }
+    if (demo) renameLegacyDemoAccounts(api);
     const existing = api.get('SELECT id FROM users LIMIT 1');
     if (existing && api.get("SELECT id FROM users WHERE role='ADMIN' AND is_active=1 AND deleted_at IS NULL LIMIT 1")) return;
-    const email = demo ? `admin@${mockDomain}` : normalize(bootstrapEmail);
+    const email = demo ? `admin@${mockDomain}` : normalize(bootstrapEmail ?? api.get("SELECT value FROM settings WHERE key='initial_admin_email'")?.value);
     const password = demo ? mockPassword : bootstrapPassword;
-    if (!email || !password) api.fail(400,'BOOTSTRAP_REQUIRED','При первом запуске задайте HRKPI_DOMAINS, HRKPI_ADMIN_EMAIL и HRKPI_ADMIN_PASSWORD либо запустите демо.');
-    if (!emailValid(email) || !allowlist(allowDomains,demo).has(email.split('@')[1])) api.fail(400,'DOMAIN_NOT_ALLOWED','Домен администратора должен быть в HRKPI_DOMAINS.');
+    if (!email || !password) api.fail(400,'BOOTSTRAP_REQUIRED','При первом запуске задайте HRKPI_ADMIN_EMAIL и HRKPI_ADMIN_PASSWORD либо запустите демо.');
+    if (!emailValid(email) || !allowlist(allowDomains,demo).has(email.split('@')[1])) api.fail(400,'DOMAIN_NOT_ALLOWED','Укажите email администратора из разрешённого домена.');
     if (!demo) passwordPolicy(api,password,email);
     const admin = api.id();
-    const hashed = passwordHash(password);
+    const salt = randomBytes(16).toString('hex');
+    const hashed = `${salt}:${scryptSync(password,salt,64).toString('hex')}`;
     api.run('INSERT INTO users(id,email,password,role,is_active,manage_access,created_at) VALUES (?,?,?,?,1,1,?)',admin,email,hashed,'ADMIN',api.now());
     if (demo && !existing) {
       const brands = api.all('SELECT id FROM brands ORDER BY code').map(brand=>brand.id);
@@ -39,11 +47,19 @@ export function bootstrap(api, { demo, bootstrapEmail, bootstrapPassword, allowD
   });
 }
 
+function renameLegacyDemoAccounts(api) {
+  const newEmail = "substr(legacy.email,1,instr(legacy.email,'@')) || ?";
+  api.run(`UPDATE users AS legacy SET email=${newEmail},version=version+1
+    WHERE legacy.deleted_at IS NULL AND legacy.email LIKE '%@chery.example'
+      AND NOT EXISTS (SELECT 1 FROM users WHERE email=(${newEmail}))`,mockDomain,mockDomain);
+}
+
 function seedDemo(api, admin, hashed) {
   const names = [
-    ['Мария Соколова','Алексей Воронов','Ольга Крылова'],['Анна Волкова','Дмитрий Орлов','Екатерина Лебедева'],
-    ['Ирина Павлова','Михаил Смирнов','София Романова'],['Никита Белов','Полина Морозова','Кирилл Новиков']
+    ['Maria Sokolova','Alexey Voronov','Olga Krylova'],['Anna Volkova','Dmitry Orlov','Ekaterina Lebedeva'],
+    ['Irina Pavlova','Mikhail Smirnov','Sofia Romanova'],['Nikita Belov','Polina Morozova','Kirill Novikov']
   ];
+  const positions = ['Sales Director','Dealer Network Team Lead','Operations Specialist'];
   const months = [];
   const today = api.today();
   const first = new Date(`${today.slice(0,7)}-01T12:00:00Z`);
@@ -58,15 +74,15 @@ function seedDemo(api, admin, hashed) {
   const brands = api.all("SELECT * FROM brands ORDER BY CASE code WHEN 'JELAND' THEN 1 WHEN 'TENET' THEN 2 WHEN 'ESTEO' THEN 3 ELSE 4 END");
   for (const [brandIndex, brand] of brands.entries()) {
     const department = api.id(), team = api.id(), supportDepartment = api.id(), supportTeam = api.id();
-    api.run('INSERT INTO departments(id,brand_id,code,name) VALUES (?,?,?,?)',department,brand.id,'SALES','Коммерческий департамент');
-    api.run('INSERT INTO teams(id,department_id,code,name) VALUES (?,?,?,?)',team,department,'RETAIL','Развитие дилерской сети');
-    api.run('INSERT INTO departments(id,brand_id,code,name) VALUES (?,?,?,?)',supportDepartment,brand.id,'OPERATIONS','Операционный департамент');
-    api.run('INSERT INTO teams(id,department_id,code,name) VALUES (?,?,?,?)',supportTeam,supportDepartment,'SERVICE','Операционная поддержка');
+    api.run('INSERT INTO departments(id,brand_id,code,name) VALUES (?,?,?,?)',department,brand.id,'SALES','Commercial Department');
+    api.run('INSERT INTO teams(id,department_id,code,name) VALUES (?,?,?,?)',team,department,'RETAIL','Dealer Network Development');
+    api.run('INSERT INTO departments(id,brand_id,code,name) VALUES (?,?,?,?)',supportDepartment,brand.id,'OPERATIONS','Operations Department');
+    api.run('INSERT INTO teams(id,department_id,code,name) VALUES (?,?,?,?)',supportTeam,supportDepartment,'SERVICE','Operations Support');
     for (const [index,name] of names[brandIndex].entries()) {
       const employee = api.id(), code = String(421 + brandIndex*10 + index).padStart(6,'0');
       const category = index === 2 ? 'SUPPORT' : 'BUSINESS';
       const employeeTeam = index === 2 ? supportTeam : team;
-      api.run('INSERT INTO employees(id,employee_key,full_name) VALUES (?,?,?)',employee,code,name);
+      api.run('INSERT INTO employees(id,employee_key,full_name,position) VALUES (?,?,?,?)',employee,code,name,positions[index]);
       api.run('INSERT INTO assignments(id,employee_id,team_id,category,effective_from,created_by) VALUES (?,?,?,?,?,?)',api.id(),employee,employeeTeam,category,`${months[0]}-01`,admin);
       if (brandIndex === 0 && index < 2) {
         const director = index === 0;
@@ -76,7 +92,7 @@ function seedDemo(api, admin, hashed) {
         api.run('INSERT INTO period_employees(month,employee_id) VALUES (?,?)',month,employee);
         const reduced = monthIndex === 2 && index === 2 && brandIndex < 2;
         const missing = monthIndex === 2 && index === 1 && brandIndex % 2 === 0;
-        const plan = category === 'BUSINESS' ? ['Выполнить план продаж','Подготовить отчёт по дилерской сети'] : ['Выполнить план операционной поддержки','Проверить качество внутренних процессов'];
+        const plan = category === 'BUSINESS' ? ['Meet the sales target','Prepare the dealer network report'] : ['Meet the operations support target','Review the quality of internal processes'];
         const values = [[plan[0],'60.00',brandIndex === 0 && index === 0 ? '120.00' : `${98 + brandIndex + index}.00`],[plan[1],reduced?'30.00':'40.00',missing?null:'80.00']];
         for (const [title,weight,fact] of values) api.run('INSERT INTO tasks(id,month,employee_id,title,weight_pct,completion_pct,created_by,updated_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)',api.id(),month,employee,title,weight,fact,admin,admin,api.now(),api.now());
       }
@@ -97,8 +113,10 @@ export function accounts(api, { demo, secure, allowDomains, origin }) {
     const home = access.employeeOrg(row.employee_id);
     const department_id = access.isHR(viewer) && row.department_id && !visible(access.scopeOrg({department_id:row.department_id}) ?? {}) ? null : row.department_id;
     const team_id = access.isHR(viewer) && row.team_id && !visible(access.scopeOrg({team_id:row.team_id}) ?? {}) ? null : row.team_id;
+    const employee = access.isEmployee(row) && row.employee_id ? api.get('SELECT employee_key FROM employees WHERE id=?',row.employee_id) : null;
     return {
       id:row.id,email:row.email,role:row.role,employee_id:row.employee_id,department_id,team_id,
+      ...(employee ? {employee_key:employee.employee_key} : {}),
       scope:row.role==='DIRECTOR'?{department_id}:row.role==='TEAM_LEAD'?{team_id}:null,
       ...(home && visible(home) ? {home_org:home} : {}),
       brand_ids:access.isHR(row)?access.assignedBrands(row):[],
@@ -119,18 +137,22 @@ export function accounts(api, { demo, secure, allowDomains, origin }) {
     if (!mayManageUser(ctx.user,row)) api.fail(404,'NOT_FOUND','Учётная запись не найдена.');
     return row;
   }
-  function throttle(ctx, operation, login = '') {
-    const keys = [api.hash(`${operation}|ip|${ctx.remote}`)];
-    if (login) keys.push(api.hash(`${operation}|login|${login}`));
+  function throttle(ctx, operation, login = '', networkLimit = 12) {
+    const buckets = [[api.hash(`${operation}|ip|${ctx.remote}`),networkLimit]];
+    if (login) buckets.push([api.hash(`${operation}|login|${login}`),12]);
     const at = Date.now();
-    api.tx(() => {
-      for (const key of keys) {
-        const attempt = api.get('SELECT * FROM attempts WHERE bucket=?',key);
-        if (attempt?.expires_at > at && attempt.count >= 12) throw Object.assign(new Error('Слишком много попыток. Повторите через несколько минут.'),{status:429,code:'RATE_LIMITED',headers:{'Retry-After':'600'}});
-        api.run('INSERT OR REPLACE INTO attempts(bucket,count,expires_at) VALUES (?,?,?)',key,attempt?.expires_at > at ? attempt.count+1 : 1,attempt?.expires_at > at ? attempt.expires_at : at+600000);
-      }
-    });
-    return keys;
+    return api.tx(() => buckets.map(([key,limit])=>{
+      const attempt = api.get('SELECT * FROM attempts WHERE bucket=?',key);
+      const current = attempt?.expires_at > at ? attempt : null;
+      if (current?.count >= limit) throw Object.assign(new Error('Слишком много попыток. Повторите через несколько минут.'),{status:429,code:'RATE_LIMITED',headers:{'Retry-After':'600'}});
+      const expires = current?.expires_at ?? at+600000;
+      api.run('INSERT OR REPLACE INTO attempts(bucket,count,expires_at) VALUES (?,?,?)',key,(current?.count ?? 0)+1,expires);
+      return {key,expires};
+    }));
+  }
+  function releaseSuccessfulAttempt([network,account]) {
+    api.run('UPDATE attempts SET count=count-1 WHERE bucket=? AND expires_at=? AND count>0',network.key,network.expires);
+    if (account) api.run('DELETE FROM attempts WHERE bucket=? AND expires_at=?',account.key,account.expires);
   }
   const resolveOrigin = ctx => origin || `${secure?'https':'http'}://${ctx.header('host')}`;
   const verifyEmail = value => {
@@ -145,6 +167,11 @@ export function accounts(api, { demo, secure, allowDomains, origin }) {
     if (employee_id && (typeof employee_id !== 'string' || !api.get('SELECT id FROM employees WHERE id=?',employee_id))) api.fail(404,'NOT_FOUND','Сотрудник не найден.');
     if (access.isStaff({role})) return { role,employee_id,department_id:null,team_id:null };
     const home = access.employeeOrg(employee_id);
+    if (access.isEmployee({role})) {
+      if (!home || home.archived_at) api.fail(409,'SCOPE_ASSIGNMENT_MISMATCH','Для учётной записи сотрудника нужно действующее кадровое назначение.');
+      if (body.department_id || body.team_id) api.fail(400,'INVALID_SCOPE','Доступ сотрудника определяется его кадровой карточкой.');
+      return { role,employee_id,department_id:null,team_id:null };
+    }
     if (!home) api.fail(409,'SCOPE_ASSIGNMENT_MISMATCH','У руководителя должно быть действующее кадровое назначение.');
     const department_id = role==='DIRECTOR' ? home.department_id : null;
     const team_id = role==='TEAM_LEAD' ? home.team_id : null;
@@ -233,48 +260,60 @@ export function accounts(api, { demo, secure, allowDomains, origin }) {
     const csrf = ctx.session?.csrf || api.secret();
     return ctx.reply({csrf_token:csrf},200,{'Set-Cookie':cookie('hrkpi_csrf',csrf,28800)});
   },{public:true});
-  api.route('POST','/auth/login/',ctx => {
+  api.route('POST','/auth/login/',async ctx => {
     const email = normalize(ctx.body.email);
     const password = ctx.body.password;
-    const keys = throttle(ctx,'login',emailValid(email)?email:'');
+    const attempts = throttle(ctx,'login',emailValid(email)?email:'',sharedNetworkLimit);
     const row = emailValid(email) && hosts.has(email.split('@')[1]) ? api.get('SELECT * FROM users WHERE email=? AND deleted_at IS NULL',email) : null;
-    const actual = passwordHash(typeof password==='string' && password.length<=128 ? password : 'invalid',row?.password?.split(':')[0] || fixedDummy);
-    if (!row?.is_active || !api.same(actual,row.password) || !access.canSignIn(row)) {
+    const actual = await passwordHash(typeof password==='string' && password.length<=128 ? password : 'invalid',row?.password?.split(':')[0] || fixedDummy);
+    const session = row && api.tx(() => {
+      const current = findUser(row.id);
+      if (!current?.is_active || current.epoch!==row.epoch || current.email!==row.email || !api.same(actual,current.password) || !access.canSignIn(current)) return null;
+      const token=api.secret(), csrf=api.secret();
+      releaseSuccessfulAttempt(attempts);
+      api.run('DELETE FROM sessions WHERE expires_at<=? OR digest=?',api.now(),ctx.session?.digest || '');
+      api.run('INSERT INTO sessions(digest,user_id,epoch,csrf,expires_at) VALUES (?,?,?,?,?)',api.hash(token),current.id,current.epoch,csrf,expiry(8));
+      api.run('UPDATE users SET last_login=? WHERE id=?',api.now(),current.id);
+      ctx.user = userBody(current);
+      ctx.audit('LOGIN','account_user',current.id,{},null,access.accountBrandIds(current));
+      return {token,csrf};
+    });
+    if (!session) {
       ctx.audit('LOGIN_FAILED','account_user',null,{},null,'FAILURE');
       api.fail(401,'INVALID_CREDENTIALS','Неверный email или пароль.');
     }
-    const token=api.secret(), csrf=api.secret();
-    api.tx(() => {
-      for (const key of keys) api.run('DELETE FROM attempts WHERE bucket=?',key);
-      api.run('DELETE FROM sessions WHERE expires_at<=? OR digest=?',api.now(),ctx.session?.digest || '');
-      api.run('INSERT INTO sessions(digest,user_id,epoch,csrf,expires_at) VALUES (?,?,?,?,?)',api.hash(token),row.id,row.epoch,csrf,expiry(8));
-      api.run('UPDATE users SET last_login=? WHERE id=?',api.now(),row.id);
-      ctx.user = userBody(row);
-      ctx.audit('LOGIN','account_user',row.id,{},null,access.accountBrandIds(row));
-    });
+    const {token,csrf}=session;
     return ctx.reply({...ctx.user,csrf_token:csrf},200,{'Set-Cookie':[cookie('hrkpi_session',token,28800),cookie('hrkpi_csrf',csrf,28800)]});
   },{public:true});
-  api.route('GET','/auth/me/',({user}) => { const {epoch,...publicUser}=user; return publicUser; });
+  api.route('GET','/auth/me/',({user}) => { const {epoch,...publicUser}=user; return publicUser; },{employee:true});
   api.route('POST','/auth/logout/',ctx => {
     api.tx(() => { api.run('DELETE FROM sessions WHERE digest=?',ctx.session.digest); ctx.audit('LOGOUT','account_user',ctx.user.id,{},null,access.accountBrandIds(ctx.user)); });
     return ctx.reply(null,204,{'Set-Cookie':[cookie('hrkpi_session','',0),cookie('hrkpi_csrf','',0)]});
-  });
+  },{employee:true});
   api.route('POST','/auth/password/reset-request/',ctx => {
     const email=normalize(ctx.body.email);
     if (!emailValid(email)) api.fail(400,'INVALID_EMAIL','Проверьте адрес электронной почты.');
     throttle(ctx,'reset-request',email);
     return ctx.reply({message:'Для восстановления доступа обратитесь к администратору.'},202);
   },{public:true});
-  for (const kind of ['activate','reset-confirm']) api.route('POST',`/auth/password/${kind}/`,ctx => {
-    throttle(ctx,kind);
+  function passwordTokenOwner(digest,kind) {
+    const token = api.get('SELECT * FROM password_tokens WHERE digest=? AND kind=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?',digest,kind,api.now());
+    const row = token && findUser(token.user_id);
+    if (!row || kind==='reset-confirm' && !row.is_active || kind==='activate' && row.password) api.fail(400,'INVALID_TOKEN','Ссылка недействительна или её срок истёк.');
+    return row;
+  }
+  for (const kind of ['activate','reset-confirm']) api.route('POST',`/auth/password/${kind}/`,async ctx => {
+    const attempts = throttle(ctx,kind,'',sharedNetworkLimit);
+    const digest = api.hash(typeof ctx.body.token==='string'?ctx.body.token:'');
+    const initial = passwordTokenOwner(digest,kind);
+    passwordPolicy(api,ctx.body.new_password,initial.email);
+    const hash = await passwordHash(ctx.body.new_password);
     return api.tx(() => {
-      const digest = api.hash(typeof ctx.body.token==='string'?ctx.body.token:'');
-      const token = api.get('SELECT * FROM password_tokens WHERE digest=? AND kind=? AND used_at IS NULL AND revoked_at IS NULL AND expires_at>?',digest,kind,api.now());
-      const row = token && findUser(token.user_id);
-      if (!row || kind==='reset-confirm' && !row.is_active || kind==='activate' && row.password) api.fail(400,'INVALID_TOKEN','Ссылка недействительна или её срок истёк.');
-      passwordPolicy(api,ctx.body.new_password,row.email);
+      const row = passwordTokenOwner(digest,kind);
+      if (row.id!==initial.id || row.epoch!==initial.epoch || row.email!==initial.email) api.fail(400,'INVALID_TOKEN','Ссылка недействительна или её срок истёк.');
+      releaseSuccessfulAttempt(attempts);
       api.run('UPDATE password_tokens SET used_at=? WHERE digest=?',api.now(),digest);
-      api.run('UPDATE users SET password=?,is_active=1,epoch=epoch+1,version=version+1 WHERE id=?',passwordHash(ctx.body.new_password),row.id);
+      api.run('UPDATE users SET password=?,is_active=1,epoch=epoch+1,version=version+1 WHERE id=?',hash,row.id);
       api.run('DELETE FROM sessions WHERE user_id=?',row.id);
       ctx.audit(kind==='activate'?'USER_ACTIVATED':'PASSWORD_RESET','account_user',row.id,{},null,access.accountBrandIds(row));
       return ctx.reply(null,204);

@@ -5,28 +5,36 @@ function columns(db, table) {
 export function migrate(db, schema, { demo }) {
   const accountTable=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
   const oldAccounts=!accountTable.sql.includes("'ADMIN'");
-  if (oldAccounts) db.exec('PRAGMA foreign_keys=OFF');
+  const upgradeAccounts=!accountTable.sql.includes("'EMPLOYEE'");
+  if (upgradeAccounts) db.exec('PRAGMA foreign_keys=OFF');
   db.exec('BEGIN IMMEDIATE');
   try {
-    if (oldAccounts) {
+    if (upgradeAccounts) {
       const existing=columns(db,'users');
       const definition=schema.match(/^CREATE TABLE IF NOT EXISTS users\(.+$/m)[0];
       db.exec(definition.replace('IF NOT EXISTS users','users_upgrade'));
-      const names=['id','email','password','employee_id','role','department_id','team_id','scope_granted_on','is_active','manage_access','version','epoch','created_at','last_login','brand_ids','audit_access','view_scopes','upload_scopes'];
-      const firstAdmin=demo ? null : db.prepare("SELECT id FROM users WHERE role='HR' AND is_active=1 AND manage_access=1 ORDER BY created_at,id LIMIT 1").get()?.id ?? null;
-      const brands=JSON.stringify(db.prepare('SELECT id FROM brands ORDER BY id').all().map(row=>row.id));
-      const values=names.map(name=>({
-        role:"CASE WHEN id=? THEN 'ADMIN' ELSE role END",
-        brand_ids:"CASE WHEN role='HR' AND id IS NOT ? THEN ? ELSE '[]' END",
-        manage_access:'CASE WHEN id=? AND role=\'HR\' THEN 1 ELSE 0 END',
-        epoch:'epoch+1',
-      }[name] || (existing.has(name)?name:name==='scope_granted_on'?'substr(created_at,1,10)':name==='audit_access'?'0':'NULL')));
-      db.prepare(`INSERT INTO users_upgrade(${names.join(',')}) SELECT ${values.join(',')} FROM users`).run(firstAdmin,firstAdmin,firstAdmin,brands);
-      db.exec('DROP TABLE users; ALTER TABLE users_upgrade RENAME TO users; DELETE FROM sessions;');
+      if (oldAccounts) {
+        const names=['id','email','password','employee_id','role','department_id','team_id','scope_granted_on','is_active','manage_access','version','epoch','created_at','last_login','brand_ids','audit_access','view_scopes','upload_scopes'];
+        const firstAdmin=demo ? null : db.prepare("SELECT id FROM users WHERE role='HR' AND is_active=1 AND manage_access=1 ORDER BY created_at,id LIMIT 1").get()?.id ?? null;
+        const brands=JSON.stringify(db.prepare('SELECT id FROM brands ORDER BY id').all().map(row=>row.id));
+        const overrides={
+          role:"CASE WHEN id=:firstAdmin THEN 'ADMIN' ELSE role END",
+          brand_ids:"CASE WHEN role='HR' AND id IS NOT :firstAdmin THEN :brands ELSE '[]' END",
+          manage_access:"CASE WHEN id=:firstAdmin AND role='HR' THEN 1 ELSE 0 END",
+          epoch:'epoch+1',
+        };
+        const values=names.map(name=>overrides[name] || (existing.has(name)?name:name==='scope_granted_on'?'substr(created_at,1,10)':name==='audit_access'?'0':'NULL'));
+        db.prepare(`INSERT INTO users_upgrade(${names.join(',')}) SELECT ${values.join(',')} FROM users`).run({firstAdmin,brands});
+        db.exec('DELETE FROM sessions;');
+      } else {
+        const fields=[...columns(db,'users_upgrade')].filter(name=>existing.has(name)).join(',');
+        db.exec(`INSERT INTO users_upgrade(${fields}) SELECT ${fields} FROM users;`);
+      }
+      db.exec('DROP TABLE users; ALTER TABLE users_upgrade RENAME TO users;');
     }
     for (const [table,fields] of Object.entries({
-      tasks:{value_target:'TEXT',value_fact:'TEXT',calc_mode:"TEXT NOT NULL DEFAULT 'LEGACY' CHECK(calc_mode IN ('LEGACY','VALUES'))"},
-      employees:{archived_at:'TEXT',directory_brand_id:'TEXT REFERENCES brands(id)'},
+      tasks:{value_target:'TEXT',value_fact:'TEXT',calc_mode:"TEXT NOT NULL DEFAULT 'LEGACY' CHECK(calc_mode IN ('LEGACY','VALUES'))",source_result:'TEXT'},
+      employees:{archived_at:'TEXT',directory_brand_id:'TEXT REFERENCES brands(id)',position:'TEXT'},
       users:{deleted_at:'TEXT',delete_records:'INTEGER NOT NULL DEFAULT 0'},
       month_publications:{brand_id:'TEXT REFERENCES brands(id)'},
       quarter_publications:{brand_id:'TEXT REFERENCES brands(id)'},
@@ -35,12 +43,12 @@ export function migrate(db, schema, { demo }) {
       const present=columns(db,table);
       for (const [name,definition] of Object.entries(fields)) if (!present.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
     }
-    if (oldAccounts && db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Migration would leave broken references');
+    if (upgradeAccounts && db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Migration would leave broken references');
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   } finally {
-    if (oldAccounts) db.exec('PRAGMA foreign_keys=ON');
+    if (upgradeAccounts) db.exec('PRAGMA foreign_keys=ON');
   }
 }

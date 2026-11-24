@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import { createApp } from './server.mjs';
+import { readXlsx } from './xlsx.mjs';
 
 const quarter = '2026-Q3';
 const months = ['2026-07', '2026-08', '2026-09'];
@@ -18,11 +19,11 @@ function fixture(testContext) {
   const { api } = app;
   const user = api.get("SELECT * FROM users WHERE role='ADMIN'");
 
-  function invoke(method, path, options = {}) {
+  function invoke(method, path, { actor = user, ...options } = {}) {
     const requestId = randomUUID();
     let tag;
     const context = {
-      user,
+      user: actor,
       requestId,
       header: name => name === 'idempotency-key' ? requestId : undefined,
       reply(data, status, headers = {}) {
@@ -35,7 +36,7 @@ function fixture(testContext) {
     return { data, tag };
   }
 
-  const brand = invoke('GET', '/org/brands/').data.results[0];
+  const [brand, otherBrand] = invoke('GET', '/org/brands/').data.results;
   const department = invoke('POST', '/org/departments/', { body: { brand_id: brand.id, code: 'QA', name: 'Quality' } }).data;
   const team = invoke('POST', '/org/teams/', { body: { department_id: department.id, code: 'T1', name: 'QA' } }).data;
   const employees = [
@@ -46,7 +47,7 @@ function fixture(testContext) {
   ];
   for (const { key, category, facts } of employees) {
     invoke('POST', '/employees/', {
-      body: { employee_key: key, full_name: `Test employee ${key}`, assignment: { team_id: team.id, category, effective_from: `${facts[0] ? months[0] : months[1]}-01` } },
+      body: { employee_key: key, full_name: `Test employee ${key}`, position: 'Quality specialist', assignment: { team_id: team.id, category, effective_from: `${facts[0] ? months[0] : months[1]}-01` } },
     });
   }
   for (const month of months) invoke('POST', '/months/', { body: { month } });
@@ -79,7 +80,7 @@ function fixture(testContext) {
 
   const lock = month => invoke('POST', `/months/${month}/lock/`, prepareLock(month)).data;
   const quarterly = version => invoke('GET', '/reports/quarterly/', { query: {quarter,brand_id:brand.id,...(version?{publication_version:String(version)}:{})} }).data;
-  return { invoke, quarterly, changeFact, prepareLock, lock,brand };
+  return { invoke, quarterly, changeFact, prepareLock, lock, brand, otherBrand };
 }
 
 function taskPath(month, key) {
@@ -117,16 +118,42 @@ test('Quarter uses exact monthly KPI, includes overperformance, and distinguishe
   assert.deepEqual([zero.kpi_pct, zero.bonus_pct, zero.months[2].state, zero.months[2].kpi_pct], ['66.67', '13.33', 'CURRENT', '0.00']);
 });
 
-test('Quarter publication references exact month versions and survives reopening and republication', t => {
-  const { invoke, quarterly, changeFact, lock,brand } = fixture(t);
+test('Quarter closes separately from its months and preserves original publication versions', t => {
+  const { invoke, quarterly, changeFact, lock, brand, otherBrand } = fixture(t);
   const [, second] = months;
+  const hrId=invoke('POST','/users/',{body:{email:'brand.hr@chery.example',role:'HR',brand_ids:[brand.id]}}).data.id;
+  const actor={id:hrId,role:'HR',brand_ids:[brand.id]};
+  const readQuarter=()=>invoke('GET',`/quarters/${quarter}/readiness/`,{actor,query:{brand_id:brand.id}});
+  const closeQuarter=(match=readQuarter().tag)=>invoke('POST',`/quarters/${quarter}/lock/`,{actor,match,body:{brand_id:brand.id}}).data;
+  const open=readQuarter();
+  assert.equal(open.data.can_close,false);
+  assert.deepEqual(open.data.months.map(({status})=>status),['OPEN','OPEN','OPEN']);
+  assert.throws(()=>closeQuarter(open.tag),{code:'QUARTER_INCOMPLETE'});
+  assert.throws(()=>invoke('GET',`/quarters/${quarter}/readiness/`,{actor,query:{brand_id:otherBrand.id}}),{status:404});
+  assert.throws(()=>invoke('POST',`/quarters/${quarter}/lock/`,{actor,match:open.tag,body:{brand_id:otherBrand.id}}),{status:404});
+  assert.throws(()=>invoke('POST',`/quarters/${quarter}/lock/`,{actor:{role:'TEAM_LEAD'},match:open.tag,body:{brand_id:brand.id}}),{status:403});
   const releases = months.map(lock);
-  assert.deepEqual(releases.map(row => row.quarter_status), ['PROVISIONAL', 'PROVISIONAL', 'FINAL']);
+  assert.deepEqual(releases.map(row => row.quarter_status), ['PROVISIONAL', 'PROVISIONAL', 'PROVISIONAL']);
+  assert.equal(quarterly().status,'PROVISIONAL');
+  assert.equal(readQuarter().data.can_close,true);
+  assert.deepEqual(readQuarter().data.months.map(({status})=>status),['LOCKED','LOCKED','LOCKED']);
+  assert.throws(()=>closeQuarter(null),{status:428});
+  assert.throws(()=>closeQuarter(open.tag),{status:412});
+  assert.equal(closeQuarter().status,'FINAL');
+  assert.throws(()=>closeQuarter(),{code:'QUARTER_LOCKED'});
 
   const original = quarterly();
   assert.equal(original.status, 'FINAL');
   assert.equal(original.publication_version, 1);
   assert.deepEqual(employee(original, '000421').months.map(month => month.publication_id), releases.map(row => row.publication_id));
+
+  function exportedMonth(version) {
+    const {data:job}=invoke('POST','/workbooks/exports/',{body:{kind:'summary',month:second,approval:true,brand_id:brand.id,publication_version:version}});
+    assert.equal(job.source_etag,null);
+    const {data:buffer}=invoke('GET',`/workbooks/exports/${job.id}/file/`);
+    return readXlsx(buffer,'Overview').find(row=>row.entries[3]?.value==='Test employee 000421').entries;
+  }
+  assert.equal(exportedMonth()[11].value,'1');
 
   const { tag } = invoke('GET', `/months/${second}/readiness/`,{query:{brand_id:brand.id}});
   invoke('POST', `/months/${second}/reopen/`, { match: tag, body: { brand_id:brand.id,reason: 'Test correction' } });
@@ -135,8 +162,12 @@ test('Quarter publication references exact month versions and survives reopening
   assert.equal(provisional.status, 'PROVISIONAL');
   assert.equal(employee(provisional, '000421').kpi_pct, '80.00');
   assert.equal(employee(quarterly(1), '000421').kpi_pct, '93.33');
+  assert.throws(()=>exportedMonth(),{status:428});
+  assert.equal(exportedMonth(releases[1].publication_version)[11].value,'1');
 
   lock(second);
+  assert.equal(quarterly().status,'PROVISIONAL');
+  closeQuarter();
   const current = quarterly();
   assert.equal(current.status, 'FINAL');
   assert.equal(current.publication_version, 2);

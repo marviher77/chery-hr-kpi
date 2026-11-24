@@ -41,7 +41,7 @@ function client(app) {
 
   async function login(login, password=demoPassword) {
     ok(await send('/auth/csrf/'));
-    return ok(await send('/auth/login/',{ method:'POST',body:{ email:`${login}@chery.example`,password } }));
+    return ok(await send('/auth/login/',{ method:'POST',body:{ email:`${login}@test.ru`,password } }));
   }
 
   return { send,login };
@@ -73,7 +73,7 @@ async function homes(admin) {
 
 async function createHR(app, admin, assigned) {
   const user='pilot.hr';
-  const record=ok(await admin.send('/users/',{method:'POST',body:{email:`${user}@chery.example`,role:'HR',brand_ids:assigned}}),201).data;
+  const record=ok(await admin.send('/users/',{method:'POST',body:{email:`${user}@test.ru`,role:'HR',brand_ids:assigned}}),201).data;
   const invite=ok(await admin.send(`/users/${record.id}/invite/`,{method:'POST'}),201).data;
   const password='CheryPilot2026!';
   const hr=client(app);
@@ -145,7 +145,7 @@ test('HR delegates independent manager rights within assigned brands and preserv
   ok(await setGrants(hr,directorPath,{view_scopes:[{department_id:JELAND.sales.id},{department_id:TENET.operations.id}],upload_scopes:[]}));
   ok(await setGrants(hr,directorPath,{upload_scopes:[{team_id:ESTEO.retail.id}]}),403);
   ok(await setGrants(hr,directorPath,{role:'ADMIN'}),403);
-  ok(await hr.send('/users/',{method:'POST',body:{email:'newadmin@chery.example',role:'ADMIN'}}),403);
+  ok(await hr.send('/users/',{method:'POST',body:{email:'newadmin@test.ru',role:'ADMIN'}}),403);
   const onlyView=(await director.login('director')).data;
   assert.equal(onlyView.view_scopes.length,2);
   assert.deepEqual(onlyView.upload_scopes,[]);

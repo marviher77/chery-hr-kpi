@@ -21,8 +21,11 @@ export const percentage=(numerator,denominator=1n)=>{
   const units=roundRatio(numerator,denominator);
   return `${units/100n}.${String(units%100n).padStart(2,'0')}`;
 };
+export const importedTaskResult = task => task.source_result ? JSON.parse(task.source_result) : null;
 
 export function taskContribution(task) {
+  const source=importedTaskResult(task);
+  if (source?.active) return source.contribution_pct==null?null:hundredths(source.contribution_pct)*(KPI_SCALE/100n);
   const weight=hundredths(task.weight_pct);
   if (task.calc_mode==='VALUES' || task.value_target!=null || task.value_fact!=null) {
     if (task.value_target==null || task.value_fact==null) return null;
@@ -35,6 +38,8 @@ export function taskContribution(task) {
 export const hasTaskFact=task=>taskContribution(task)!==null;
 
 export function taskPerformance(task) {
+  const source=importedTaskResult(task);
+  if (source?.active) return {completion_pct:source.completion_pct,contribution_pct:source.contribution_pct};
   const measured=task.calc_mode==='VALUES' || task.value_target!=null || task.value_fact!=null;
   if (measured) {
     if (task.value_target==null || task.value_fact==null) return {completion_pct:null,contribution_pct:null};

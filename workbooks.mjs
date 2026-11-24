@@ -1,17 +1,19 @@
 import { createXlsx, readXlsx } from './xlsx.mjs';
 import { normalizeTaskValue, taskPerformance } from './public/task-math.js';
+import { approvalSheet } from './approval-workbook.mjs';
 
 const schema_version='1.1';
 const supportedVersions=new Set(['1.0',schema_version]);
 const mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-const staffHeaders=['employee_key','full_name','brand_code','department_code','team_code','category','effective_from','effective_to'];
+const staffRequired=['employee_key','full_name','brand_code','department_code','team_code','category','effective_from','effective_to'];
+const staffHeaders=[...staffRequired.slice(0,2),'position',...staffRequired.slice(2)];
 const taskRequired=['month','employee_key','task_key','title','description','weight_pct','row_version'];
 const taskValues=['value_target','value_fact'];
 const orgCodes=['brand_code','department_code','team_code'];
 const taskHeaders=['month','employee_key','task_key','title','description','weight_pct',...taskValues,'completion_pct','row_version',...orgCodes];
-const taskFileHeaders=[...taskHeaders,'contribution_pct','month_status','publication_version'];
+const taskFileHeaders=[...taskHeaders,'contribution_pct','month_status','publication_version','position'];
 const numericFields=new Set(['weight_pct','completion_pct','contribution_pct','row_version','publication_version',...taskValues]);
-const textFields=new Set(['month','employee_key','task_key',...orgCodes]);
+const textFields=new Set(['month','employee_key','task_key','position',...orgCodes]);
 const columnsOf=(headers,fields)=>headers.flatMap((field,index)=>fields.has(field)?[index]:[]);
 const copyColumns=(row,keys)=>keys.map(key=>row[key] ?? null);
 const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10)===value;
@@ -52,7 +54,7 @@ function multipart(api,ctx) {
 
 function readUpload(api,file,kind) {
   const sheet=kind==='employees'?'Employees':'Tasks';
-  const keys=kind==='employees'?staffHeaders:taskRequired;
+  const keys=kind==='employees'?staffRequired:taskRequired;
   const editable=kind==='employees'?staffHeaders:taskHeaders;
   let parsed;
   try { parsed=readXlsx(file,sheet); } catch (error) { api.fail(422,'INVALID_WORKBOOK',error instanceof RangeError ? 'Структура книги Excel повреждена.' : error.message); }
@@ -86,7 +88,7 @@ function readUpload(api,file,kind) {
         errors.push({field,code:'NUMBER_REQUIRED',message:'Укажите значение числом в обычном числовом формате.'});
       }
       if (textFields.has(field) && !['inlineStr','s','str'].includes(entry.type)) {
-        errors.push({field,code:'TEXT_REQUIRED',message:'Используйте текстовый формат, чтобы сохранить ключ или месяц.'});
+        errors.push({field,code:'TEXT_REQUIRED',message:field==='position'?'Укажите должность текстом.':'Используйте текстовый формат, чтобы сохранить ключ или месяц.'});
       }
       fields[field]=entry.value.trim();
     }
@@ -121,7 +123,7 @@ function staffTeam(api,fields) {
 
 function staffPlan(api,ctx,rows,apply) {
   const ordered=[...rows].sort((a,b)=>(a.fields.effective_from||'').localeCompare(b.fields.effective_from||'') || a.row_no-b.row_no);
-  const seen=new Set(), names=new Map(), limits=new Map(), brandIds=new Set();
+  const seen=new Set(), names=new Map(), positions=new Map(), limits=new Map(), brandIds=new Set();
   for (const row of ordered) {
     const f=row.fields;
     const start=f.effective_from || '', end=f.effective_to || null;
@@ -141,8 +143,12 @@ function staffPlan(api,ctx,rows,apply) {
     }
     const key=`${f.employee_key}\0${start}`;
     if (seen.has(key) || (names.has(f.employee_key) && names.get(f.employee_key)!==f.full_name)) rowError(row,'employee_key','DUPLICATE_EMPLOYEE','В книге повторяется назначение или расходится ФИО.');
+    if (f.position && positions.has(f.employee_key) && positions.get(f.employee_key)!==f.position) {
+      rowError(row,'position','POSITION_CONFLICT','Укажите одну текущую должность для сотрудника во всех строках.');
+    }
     if (limits.has(f.employee_key) && limits.get(f.employee_key)>start) rowError(row,'effective_from','ASSIGNMENT_OVERLAP','Два интервала назначения в книге пересекаются.');
     seen.add(key); names.set(f.employee_key,f.full_name);
+    if (f.position) positions.set(f.employee_key,f.position);
     if (row.errors.length) {
       if (apply) api.fail(409,'PREVIEW_STALE','Данные или права изменились. Загрузите книгу для повторной проверки.');
       continue;
@@ -153,15 +159,16 @@ function staffPlan(api,ctx,rows,apply) {
     api.db.exec('SAVEPOINT workbook_row');
     try {
       if (!employee) {
-        api.invoke(ctx,'POST','/employees/',{body:{employee_key:f.employee_key,full_name:f.full_name,assignment}});
+        api.invoke(ctx,'POST','/employees/',{body:{employee_key:f.employee_key,full_name:f.full_name,position:f.position,assignment}});
         row.action='CREATE';
       } else {
         const exact=api.get('SELECT a.*,t.department_id,d.brand_id FROM assignments a JOIN teams t ON t.id=a.team_id JOIN departments d ON d.id=t.department_id WHERE a.employee_id=? AND a.effective_from=?',employee.id,start);
         if (exact && !api.access.canManageOrg(ctx.user,exact)) api.fail(404,'ROW_ACCESS_DENIED','Строка недоступна для загрузки.');
         if (exact && !(exact.team_id===team.id && exact.category===f.category && (exact.effective_to===end || (end===null && exact.effective_to && api.get('SELECT id FROM assignments WHERE employee_id=? AND effective_from=?',employee.id,exact.effective_to))))) api.fail(409,'ASSIGNMENT_CONFLICT','Назначение на эту дату отличается от кадрового справочника.');
         let revision=employee.version;
-        if (employee.full_name!==f.full_name) {
-          api.invoke(ctx,'PATCH',path,{body:{full_name:f.full_name},match:api.etag(revision)});
+        if (employee.full_name!==f.full_name || f.position && employee.position!==f.position) {
+          const body={full_name:f.full_name,...(f.position?{position:f.position}:{})};
+          api.invoke(ctx,'PATCH',path,{body,match:api.etag(revision)});
           revision++;
           row.action='UPDATE';
         }
@@ -316,6 +323,7 @@ const orgHelp={
 const staffHelp={
   employee_key:employeeKeyHelp,
   full_name:['ФИО сотрудника','Да','Текст','От 1 до 240 символов','—','Пользователь','Елена Иванова'],
+  position:['Текущая должность','Для нового сотрудника','Текст','От 1 до 200 символов. Пусто при обновлении — оставить прежнюю должность','—','Пользователь','Менеджер по продажам'],
   ...orgHelp,
   category:['Категория начисления премии','Да','Текст','SUPPORT или BUSINESS','—','Пользователь','BUSINESS'],
   effective_from:['Начало назначения включительно','Да','ГГГГ-ММ-ДД или дата Excel','Календарная дата','дата','Пользователь','2026-11-01'],
@@ -335,7 +343,8 @@ const taskHelp={
   ...Object.fromEntries(orgCodes.map(field=>[field,[...orgHelp[field].slice(0,1),'Нет',orgHelp[field][2],'При заполнении должен совпадать с действующим назначением',...orgHelp[field].slice(4)]])),
   contribution_pct:['Вклад: вес × выполнение ÷ 100','Нет','Обычное число','Справочный столбец выгрузки','п. п.','Система','24'],
   month_status:['Состояние месяца сотрудника','Нет','Текст','OPEN или LOCKED. Справочный столбец выгрузки','—','Система','OPEN'],
-  publication_version:['Версия публикации','Нет','Целое число','Справочный столбец выгрузки','—','Система','1']
+  publication_version:['Версия публикации','Нет','Целое число','Справочный столбец выгрузки','—','Система','1'],
+  position:['Должность сотрудника','Нет','Текст','Справочный столбец выгрузки','—','Система','Менеджер по продажам']
 };
 
 function taskSheet(name,headers,rows) {
@@ -357,8 +366,8 @@ function instructions(kind,{forExport=false}={}) {
       ['Проверка','Сначала откройте предпросмотр.','','','Исправьте ошибки и подтвердите загрузку.']
     ]};
   const exampleRow=tasks?
-    {month:'2026-11',employee_key:'000421',title:'Продажи автомобилей',description:'Число проданных автомобилей, шт.',weight_pct:'20',value_target:'50',value_fact:'60',completion_pct:'120',contribution_pct:'24',brand_code:'TENET',department_code:'SALES',team_code:'RETAIL'}:
-    {employee_key:'000421',full_name:'Елена Иванова',brand_code:'TENET',department_code:'SALES',team_code:'RETAIL',category:'BUSINESS',effective_from:'2026-11-01'};
+    {month:'2026-11',employee_key:'000421',title:'Продажи автомобилей',description:'Число проданных автомобилей, шт.',weight_pct:'20',value_target:'50',value_fact:'60',completion_pct:'120',contribution_pct:'24',position:'Менеджер по продажам',brand_code:'TENET',department_code:'SALES',team_code:'RETAIL'}:
+    {employee_key:'000421',full_name:'Елена Иванова',position:'Менеджер по продажам',brand_code:'TENET',department_code:'SALES',team_code:'RETAIL',category:'BUSINESS',effective_from:'2026-11-01'};
   const example=taskSheet('Пример (не импортируется)',headers,[copyColumns(exampleRow,headers)]);
   return [guide,example];
 }
@@ -375,12 +384,12 @@ function allResults(api,ctx,path,query) {
 }
 
 function monthlySheet(options,result) {
-  const headers=['employee_key','full_name','brand','department','team','category','month'];
+  const headers=['employee_key','full_name','position','brand','department','team','category','month'];
   const points=['KPI, п.п.','Ставка премии, п.п.','Премия, п.п.'];
   headers.push('Итоговый вес, п.п.',...points,'status','publication_version');
   const rows=result.results.map(row=>{
     const org=row.org || {};
-    const base=[row.employee_key,row.full_name,org.brand_name||org.brand_code,org.department_name||org.department_code,org.team_name||org.team_code,row.category,options.month];
+    const base=[row.employee_key,row.full_name,row.position,org.brand_name||org.brand_code,org.department_name||org.department_code,org.team_name||org.team_code,row.category,options.month];
     const percentages=[row.kpi_pct,row.bonus_rate_pct,row.bonus_pct];
     const versions=[row.status||result.status,row.publication_version??result.publication_version??null];
     return [...base,row.total_weight_pct,...percentages,...versions];
@@ -404,7 +413,7 @@ function quarterlySheet(options,result,brandName) {
     return from;
   }
   group('Отчётный период',['Год','Квартал']);
-  group('Сотрудник и оргструктура',['Табельный номер','ФИО сотрудника','Бренд','Департамент','Отдел','Категория']);
+  group('Сотрудник и оргструктура',['Табельный номер','ФИО сотрудника','Должность','Бренд','Департамент','Отдел','Категория']);
   const monthStart=group('Месячные бонусы',months.map(month=>`${month}, %`));
   const quarterStart=group('Расчёт за квартал',['KPI за квартал, %','Ставка премии, %','Начисленный бонус, %','Коэффициент, %','Итоговый бонус, %']);
   const versionStart=group('Публикация',['Статус','Версия']);
@@ -414,14 +423,14 @@ function quarterlySheet(options,result,brandName) {
       const entry=row.months?.[index];
       return ['LOCKED','CURRENT'].includes(entry?.state)?entry.bonus_pct??null:null;
     });
-    return [year,ordinal,row.employee_key,row.full_name,org.brand_name||org.brand_code,org.department_name||org.department_code,org.team_name||org.team_code,
+    return [year,ordinal,row.employee_key,row.full_name,row.position,org.brand_name||org.brand_code,org.department_name||org.department_code,org.team_name||org.team_code,
       ({BUSINESS:'Бизнес',SUPPORT:'Поддержка'})[row.category]??row.category,...monthBonus,row.kpi_pct,row.bonus_rate_pct,row.accrued_bonus_pct,row.coefficient_pct,row.final_bonus_pct,
       quarterStatus[row.status||result.status],row.publication_version??result.publication_version??null];
   });
-  const heading=[options.approval?'Квартальная сводка на согласование':'Квартальная сводка',`${ordinal} квартал ${year}`,brandName,
+  const heading=['Квартальная сводка',`${ordinal} квартал ${year}`,brandName,
     result.publication_version?`Версия ${result.publication_version}`:quarterStatus[result.status]].filter(Boolean).join('  ·  ');
   return {name:'Summary',heading,columnGroups,headers,rows,freezeColumns:4,
-    widths:[10,11,20,32,19,26,24,16,15,15,15,20,20,22,18,22,21,10],
+    widths:[10,11,20,32,30,19,26,24,16,15,15,15,20,20,22,18,22,21,10],
     numeric:[0,1,...headers.flatMap((field,index)=>field.endsWith(', %')?[index]:[]),versionStart+1],
     integers:[0,1,versionStart+1],text:[2],
     boldNumbers:[monthStart,monthStart+1,monthStart+2,quarterStart+1,quarterStart+2,quarterStart+4],
@@ -476,7 +485,7 @@ export function workbooks(api) {
         WHERE b.archived_at IS NULL AND d.archived_at IS NULL AND t.archived_at IS NULL ORDER BY b.code,d.code,t.code`);
       references.push({name:'Оргструктура',headers:['brand_code','department_code','team_code','Отдел'],rows:units.filter(row=>api.access.canManageOrg(ctx.user,row)).map(row=>[row.code,row.department,row.team,row.name])});
     } else if (api.access.hasView(ctx.user)) {
-      references.push({name:'Сотрудники',headers:['employee_key','full_name'],text:[0],rows:allResults(api,ctx,'/employees/',{}).results.map(row=>[row.employee_key,row.full_name])});
+      references.push({name:'Сотрудники',headers:['employee_key','full_name','position'],text:[0,2],rows:allResults(api,ctx,'/employees/',{}).results.map(row=>[row.employee_key,row.full_name,row.position])});
     }
     const sheets=[taskSheet(kind==='employees'?'Employees':'Tasks',kind==='employees'?staffHeaders:taskHeaders,[]),...instructions(kind),...references];
     return sendFile(ctx,createXlsx(sheets),`chery-${kind}-template`);
@@ -562,8 +571,8 @@ export function workbooks(api) {
     if (!['tasks','summary'].includes(kind) || Boolean(month)===Boolean(quarter) || kind==='tasks' && !month || typeof approval!=='boolean' || brand_id!==undefined && (!approval || typeof brand_id!=='string') || !filters || typeof filters!=='object' || Array.isArray(filters) || Object.values(filters).some(value=>!['string','boolean','number'].includes(typeof value)) || Object.keys(filters).some(name=>['month','quarter','publication_version','page','page_size','path'].includes(name))) api.fail(400,'INVALID_EXPORT','Выберите вид выгрузки, один период и допустимые фильтры.');
     if (!api.access.hasView(ctx.user) || (approval||publication_version!==undefined) && !api.access.isStaff(ctx.user)) api.fail(403,'FORBIDDEN','Недостаточно прав для выгрузки.');
     const monthlyApproval=approval&&Boolean(month);
-    if (approval && (kind!=='summary' || Object.keys(filters).length || monthlyApproval&&publication_version!==undefined)) {
-      api.fail(400,'INVALID_APPROVAL_EXPORT',monthlyApproval?'Для согласования выгрузите полный открытый месяц по бренду.':'Для согласования выгрузите полный квартал по бренду.');
+    if (approval && (kind!=='summary' || Object.keys(filters).length)) {
+      api.fail(400,'INVALID_APPROVAL_EXPORT',monthlyApproval?'Для согласования выгрузите полный месяц по бренду.':'Для согласования выгрузите полный квартал по бренду.');
     }
     if (approval && !brand_id) {
       const assigned=api.access.assignedBrands(ctx.user);
@@ -576,24 +585,27 @@ export function workbooks(api) {
     if (old) return replyJob(ctx,old,202);
     const query={...Object.fromEntries(Object.entries(filters).map(([k,v])=>[k,String(v)])),...(month?{month}:{quarter}),...(publication_version===undefined?{}:{publication_version:String(publication_version)}),...(approval?{brand_id}:{})};
     let source_etag=null;
-    if (monthlyApproval) {
-      source_etag=api.reports.getReadinessTag(month,brand_id,ctx.user);
-      const period=api.periods.brandMonth(month,brand_id);
-      if (!period || period.status!=='OPEN') api.fail(409,'APPROVAL_EXPORT_INVALID','Для согласования нужен открытый месяц.');
-      api.requireMatch(source_etag,ctx.match);
+    if (monthlyApproval && publication_version===undefined) {
+      const current=api.reports.getReadinessTag(month,brand_id,ctx.user);
+      if (api.periods.brandMonth(month,brand_id).status==='OPEN') {
+        source_etag=current;
+        api.requireMatch(source_etag,ctx.match);
+      }
     }
     const report=allResults(api,ctx,kind==='tasks'?'/tasks/':month?'/reports/monthly/':'/reports/quarterly/',query);
     const reportBrand=brand_id||filters.brand_id;
     const brandName=reportBrand?api.get('SELECT name FROM brands WHERE id=?',reportBrand)?.name:null;
     const material=kind==='tasks'?taskSheet('Tasks',taskFileHeaders,report.results.map(row=>copyColumns({...row,...Object.fromEntries(orgCodes.map(field=>[field,row.org?.[field]]))},taskFileHeaders)))
-      :month?monthlySheet(options,report):quarterlySheet(options,report,brandName);
-    const metadata={name:'Метаданные',headers:['Поле','Значение'],widths:[30,70],rows:[['schema_version',schema_version],['period',month||quarter],['status',report.status||''],['publication_version',report.publication_version||''],['source_etag',source_etag||''],['generated_at',api.now()],['approval',approval?'true':'false'],['Единицы',formatCaption.join(', ')+' — процентные пункты']]};
+      :approval?approvalSheet(options,report,brandName):month?monthlySheet(options,report):quarterlySheet(options,report,brandName);
+    const units=approval?'Overview: числовые ячейки с процентным форматом (100% = 1)'
+      :formatCaption.join(', ')+' — процентные пункты';
+    const metadata={name:'Метаданные',headers:['Поле','Значение'],widths:[30,70],rows:[['schema_version',schema_version],['period',month||quarter],['status',report.status||''],['publication_version',report.publication_version||''],['source_etag',source_etag||''],['generated_at',api.now()],['approval',approval?'true':'false'],['Единицы',units]]};
     const id=api.id();
     metadata.rows.unshift(['job_id',id]);
     if (brand_id) metadata.rows.push(['brand_id',brand_id]);
     const sheets=[material,metadata,...(kind==='tasks'?instructions('tasks',{forExport:true}):[])];
     if (detail && month && kind==='summary') {
-      const keys=['employee_key','task_key','title','weight_pct',...taskValues,'completion_pct','contribution_pct'];
+      const keys=['employee_key','position','task_key','title','weight_pct',...taskValues,'completion_pct','contribution_pct'];
       const tasks=allResults(api,ctx,'/tasks/',Object.fromEntries(Object.entries(query).filter(([key])=>!['readiness','ordering','q'].includes(key)))).results;
       const eligible=new Set(report.results.map(row=>row.employee_key));
       sheets.push(taskSheet('Details',keys,tasks.filter(task=>eligible.has(task.employee_key)).map(row=>copyColumns(row,keys))));

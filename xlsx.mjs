@@ -76,6 +76,8 @@ const measureFormat = '#,##0.0000';
 const numberStyles={decimal:2,text:3,measure:4,integer:5,wrap:6,blue:7,green:8,yellow:9,red:10,boldDecimal:11,group:12};
 const tones=[['235EAA','E8F0FF'],['176147','E4F3EA'],['865A09','FFF3CF'],['A52D3B','FCE9ED']];
 const toneStyle={'weight-full':numberStyles.blue,'weight-alert':numberStyles.red,'kpi-high':numberStyles.green,'kpi-mid':numberStyles.yellow,'kpi-low':numberStyles.red};
+const gridStyles={title:13,date:14,header:15,text:16,integer:17,percent:18,boldPercent:19,
+  'kpi-high':20,'kpi-mid':21,'kpi-low':22,blue:23};
 
 function sheetXml({ headers, rows, numeric = [], widths = [], text = [], measures = [], integers = [], boldNumbers = [], colors={}, wrap=false,
   heading='', columnGroups=[], freezeColumns=0 }) {
@@ -116,15 +118,39 @@ function sheetXml({ headers, rows, numeric = [], widths = [], text = [], measure
   return `${xmlHeader}<worksheet xmlns="${main}"><sheetViews><sheetView workbookViewId="0">${pane}</sheetView></sheetViews><cols>${columns}</cols><sheetData>${bands.join('')}${contents}</sheetData><autoFilter ref="A${headerRow}:${lastColumn}${rows.length+headerRow}"/>${merged}</worksheet>`;
 }
 
+function gridSheetXml({ rows, widths, merges }) {
+  const columns=widths.map((width,index)=>`<col min="${index+1}" max="${index+1}" width="${width}" customWidth="1"/>`).join('');
+  const contents=rows.map(({row,height,cells})=>{
+    const values=cells.map(({column:col,value,style})=>{
+      const attributes=`r="${column(col)}${row}" s="${gridStyles[style]}"`;
+      if (value==null) return `<c ${attributes}/>`;
+      if (typeof value==='number') return `<c ${attributes}><v>${value}</v></c>`;
+      return `<c ${attributes} t="inlineStr"><is><t xml:space="preserve">${xml(value)}</t></is></c>`;
+    }).join('');
+    const size=height?` ht="${height}" customHeight="1"`:'';
+    return `<row r="${row}"${size}>${values}</row>`;
+  }).join('');
+  const merged=merges.map(([col,row,lastCol,lastRow])=>`<mergeCell ref="${column(col)}${row}:${column(lastCol)}${lastRow}"/>`).join('');
+  return `${xmlHeader}<worksheet xmlns="${main}"><sheetViews><sheetView workbookViewId="0" showGridLines="0"/></sheetViews>`+
+    `<sheetFormatPr defaultRowHeight="19"/><cols>${columns}</cols><sheetData>${contents}</sheetData><mergeCells count="${merges.length}">${merged}</mergeCells></worksheet>`;
+}
+
 function stylesXml() {
   const font=(color,bold=Boolean(color))=>`<font>${bold?'<b/>':''}${color?`<color rgb="FF${color}"/>`:''}<sz val="11"/><name val="Calibri"/></font>`;
   const fill=color=>`<fill><patternFill patternType="solid"><fgColor rgb="FF${color}"/><bgColor indexed="64"/></patternFill></fill>`;
-  const cell=(numFmtId,fontId=0,fillId=0,extra='',body='')=>`<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${fillId}" borderId="0" xfId="0"${numFmtId?' applyNumberFormat="1"':''}${fontId?' applyFont="1"':''}${fillId?' applyFill="1"':''}${extra}>${body}</xf>`;
+  const cell=(numFmtId,fontId=0,fillId=0,extra='',body='',borderId=0)=>`<xf numFmtId="${numFmtId}" fontId="${fontId}" fillId="${fillId}" borderId="${borderId}" xfId="0"${numFmtId?' applyNumberFormat="1"':''}${fontId?' applyFont="1"':''}${fillId?' applyFill="1"':''}${borderId?' applyBorder="1"':''}${extra}>${body}</xf>`;
+  const align=(horizontal,wrap=false)=>`<alignment horizontal="${horizontal}" vertical="center"${wrap?' wrapText="1"':''}/>`;
+  const gridCell=(format,fontId=0,fillId=0,horizontal='center',wrap=false,borderId=1)=>cell(format,fontId,fillId,' applyAlignment="1"',align(horizontal,wrap),borderId);
+  const border=['left','right','top','bottom'].map(side=>`<${side} style="thin"><color rgb="FFD1D5DB"/></${side}>`).join('');
   const records=[cell(0),cell(0,1,2),cell(164),cell(49),cell(165),cell(1),cell(0,0,0,' applyAlignment="1"','<alignment wrapText="1" vertical="center"/>'),...tones.map((_,i)=>cell(164,i+2,i+3)),cell(164,tones.length+2),cell(0,tones.length+3,tones.length+3)];
-  return `${xmlHeader}<styleSheet xmlns="${main}"><numFmts count="2"><numFmt numFmtId="164" formatCode="${decimalFormat}"/><numFmt numFmtId="165" formatCode="${measureFormat}"/></numFmts>`+
+  const bold=tones.length+2, gray=tones.length+4;
+  records.push(gridCell(0,bold,0,'left',false,0),gridCell(166,bold,0,'center',false,0),gridCell(0,bold,gray,'center',true),
+    gridCell(0,0,0,'left',true),gridCell(1),gridCell(10,0,gray),gridCell(10,bold,gray),
+    ...[1,2,3,0].map(i=>gridCell(10,i+2,i+3)));
+  return `${xmlHeader}<styleSheet xmlns="${main}"><numFmts count="3"><numFmt numFmtId="164" formatCode="${decimalFormat}"/><numFmt numFmtId="165" formatCode="${measureFormat}"/><numFmt numFmtId="166" formatCode="yyyy-mm-dd"/></numFmts>`+
     `<fonts count="${tones.length+4}">${font()}${font('FFFFFF')}${tones.map(([color])=>font(color)).join('')}${font(null,true)}${font('334155')}</fonts>`+
-    `<fills count="${tones.length+4}"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>${fill('222B3B')}${tones.map(([,color])=>fill(color)).join('')}${fill('E5EEF8')}</fills>`+
-    '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'+
+    `<fills count="${tones.length+5}"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>${fill('222B3B')}${tones.map(([,color])=>fill(color)).join('')}${fill('E5EEF8')}${fill('F2F2F2')}</fills>`+
+    `<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border>${border}<diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>`+
     `<cellXfs count="${records.length}">${records.join('')}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;
 }
 
@@ -139,7 +165,7 @@ export function createXlsx(sheets) {
     'xl/_rels/workbook.xml.rels':`${xmlHeader}<Relationships xmlns="${rels}">${links}<Relationship Id="rId${sheets.length+1}" Type="${office}/styles" Target="styles.xml"/></Relationships>`,
     'xl/styles.xml':stylesXml()
   };
-  sheets.forEach((sheet,i)=>{ files[`xl/worksheets/sheet${i+1}.xml`]=sheetXml(sheet); });
+  sheets.forEach((sheet,i)=>{ files[`xl/worksheets/sheet${i+1}.xml`]=sheet.grid?gridSheetXml(sheet.grid):sheetXml(sheet); });
   return pack(files);
 }
 

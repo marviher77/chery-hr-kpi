@@ -35,7 +35,7 @@ function fixture(t) {
 
   function add(key,facts,{category='BUSINESS',unit=team}={}) {
     const start=facts.findIndex(value=>value!==undefined);
-    const added=call('POST','/employees/',{body:{employee_key:key,full_name:`Employee ${key}`,
+    const added=call('POST','/employees/',{body:{employee_key:key,full_name:`Employee ${key}`,position:'Specialist',
       assignment:{team_id:unit.id,category,effective_from:`${months[start]}-01`}}});
     for (const [index,value] of facts.entries()) {
       if (value===undefined) continue;
@@ -55,12 +55,14 @@ function fixture(t) {
     const approval=call('POST','/workbooks/exports/',{body:{kind:'summary',month,approval:true,brand_id:brand.id},match:etag}).data;
     return call('POST',`/months/${month}/lock/`,{match:etag,body:{brand_id:brand.id,approval_export_id:approval.id,approval_date:'2026-10-05'}}).data;
   }
+  const quarterReadiness=()=>call('GET',`/quarters/${quarter}/readiness/`,{query:{brand_id:brand.id}});
+  const closeQuarter=(match=quarterReadiness().etag)=>call('POST',`/quarters/${quarter}/lock/`,{match,body:{brand_id:brand.id}}).data;
   function exportQuarter(publication_version,actor) {
     const job=call('POST','/workbooks/exports/',{body:{kind:'summary',quarter,brand_id:brand.id,approval:true,publication_version},actor}).data;
     const buffer=call('GET',`/workbooks/exports/${job.id}/file/`,{actor}).data;
-    return {job,rows:readXlsx(buffer,'Summary')};
+    return {job,rows:readXlsx(buffer,'Overview')};
   }
-  return {api,call,edit,add,brand,otherBrand,otherTeam,row,report,lock,exportQuarter};
+  return {api,call,edit,add,brand,otherBrand,otherTeam,row,report,lock,exportQuarter,quarterReadiness,closeQuarter};
 }
 
 test('Quarter coefficients apply once to accrued bonuses, persist zero and validate access and inputs',t=>{
@@ -106,11 +108,16 @@ test('Quarter coefficients apply once to accrued bonuses, persist zero and valid
 });
 
 test('Approval exports match frozen quarterly reports and distinguish blank months from numeric zero',t=>{
-  const {call,add,edit,row,lock,brand,exportQuarter}=fixture(t);
+  const {call,add,edit,row,lock,brand,exportQuarter,quarterReadiness,closeQuarter}=fixture(t);
   add('A',['100.00','100.00','100.00']);
   add('LATE',[undefined,'0.00','100.00']);
   edit('A','0',1);
   for (const month of months) lock(month);
+  const beforeEdit=quarterReadiness().etag;
+  edit('LATE','95',1);
+  assert.throws(()=>closeQuarter(beforeEdit),{status:412});
+  const beforeClose=quarterReadiness().etag;
+  closeQuarter(beforeClose);
   assert.equal(row('A').status,'FINAL');
   assert.equal(row('A').can_edit_coefficient,false);
   assert.throws(()=>edit('A','80',2),{code:'QUARTER_FINAL'});
@@ -119,24 +126,35 @@ test('Approval exports match frozen quarterly reports and distinguish blank mont
     const {job,rows}=exportQuarter(version);
     assert.equal(job.approval,true);
     assert.equal(job.quarter,quarter);
-    assert.match(rows[0].entries[0].value,/на согласование.*3 квартал 2026.*Версия/u);
-    const headers=rows[2].entries.map(cell=>cell.value);
-    const field=(key,label)=>rows.slice(3).find(row=>row.entries[2].value===key).entries[headers.indexOf(label)];
-    assert.equal(field('A','Начисленный бонус, %').value,'20.00');
-    assert.equal(field('A','Коэффициент, %').value,expected==='0.00'?'0.00':'80.00');
-    assert.equal(field('A','Итоговый бонус, %').value,expected);
-    assert.equal(field('LATE','Июль, %').value,'');
-    assert.equal(field('LATE','Август, %').value,'0.00');
-    assert.equal(field('LATE','Август, %').type,'n');
+    const heading=rowNo=>rows.find(row=>row.rowNo===rowNo).entries;
+    const field=(key,column)=>rows.find(row=>row.entries[3]?.value===`Employee ${key}`).entries[column];
+    assert.equal(heading(2)[3].value,'Bonus calculation');
+    assert.equal(heading(3)[10].value,'Q3 2026');
+    assert.match(heading(3)[3].value,new RegExp(`Published · v${version}$`));
+    assert.deepEqual(heading(5).slice(6,9).map(cell=>cell.value),['July','August','September']);
+    assert.equal(field('A',12).value,'0.2');
+    assert.equal(field('A',14).value,expected==='0.00'?'0':'0.8');
+    assert.equal(field('A',16).value,expected==='0.00'?'0':'0.16');
+    assert.equal(field('A',16).percentage,true);
+    assert.ok(Math.abs(Number(field('A',18).value)-Number(field('A',14).value))<1e-12);
+    assert.equal(field('LATE',6).value,'');
+    assert.equal(field('LATE',7).value,'0');
+    assert.equal(field('LATE',7).type,'n');
+    assert.equal(heading(31)[22].value,'Performance assessment statistic');
+    const custom=rows.find(row=>row.rowNo>=34 && row.entries[22]?.value==='0.95').entries;
+    assert.equal(custom[23].value,'1');
+    assert.equal(custom[24].value,'0.5');
   }
   assertExport(1,'0.00');
-  const month=months[1];
-  const {etag}=call('GET',`/months/${month}/readiness/`,{query:{brand_id:brand.id}});
-  call('POST',`/months/${month}/reopen/`,{match:etag,body:{brand_id:brand.id,reason:'Корректировка квартала'}});
+  const {etag}=quarterReadiness();
+  const reopened=call('POST',`/quarters/${quarter}/reopen/`,{match:etag,body:{brand_id:brand.id,reason:'Корректировка квартала'}}).data;
+  assert.equal(reopened.can_close,true);
+  assert.ok(reopened.months.every(month=>month.status==='LOCKED'));
+  assert.throws(()=>closeQuarter(beforeClose),{status:412});
   assert.equal(row('A').coefficient_pct,'0.00');
   assert.equal(row('A').can_edit_coefficient,true);
   edit('A','80',2);
-  lock(month);
+  closeQuarter();
   assert.equal(row('A').final_bonus_pct,'16.00');
   assert.equal(row('A',{publication_version:'1'}).final_bonus_pct,'0.00');
   assertExport(1,'0.00');

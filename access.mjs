@@ -4,6 +4,8 @@ export const isAdmin = user => user?.role === 'ADMIN';
 export const isHR = user => user?.role === 'HR';
 export const isStaff = user => isAdmin(user) || isHR(user);
 export const isManager = user => managerRoles.has(user?.role);
+export const isEmployee = user => user?.role === 'EMPLOYEE';
+export const ownsEmployee = (user, employeeId) => isEmployee(user) && Boolean(employeeId) && user.employee_id === employeeId;
 
 function list(value) {
   if (Array.isArray(value)) return value;
@@ -83,6 +85,10 @@ export function installAccess(api) {
 
   function canSignIn(user) {
     if (isStaff(user)) return true;
+    if (isEmployee(user)) {
+      const org = employeeOrg(user.employee_id);
+      return Boolean(org && !org.archived_at);
+    }
     if (!isManager(user)) return false;
     if (user.view_scopes == null && user.upload_scopes == null) return legacyEligible(user);
     return Boolean(employeeOrg(user.employee_id));
@@ -96,7 +102,7 @@ export function installAccess(api) {
 
   function accountBrandIds(user) {
     if (isHR(user)) return assignedBrands(user);
-    if (!isManager(user)) return [];
+    if (!isManager(user) && !isEmployee(user)) return [];
     return [...new Set([...assignedBrands(user), employeeOrg(user.employee_id)?.brand_id].filter(Boolean))];
   }
 
@@ -121,7 +127,7 @@ export function installAccess(api) {
   }
 
   api.access = {
-    isAdmin, isHR, isStaff, isManager, canAudit:user => isAdmin(user) || (isHR(user) && Boolean(user.audit_access)),
+    isAdmin, isHR, isStaff, isManager, isEmployee, ownsEmployee, canAudit:user => isAdmin(user) || (isHR(user) && Boolean(user.audit_access)),
     assignedBrands, accountBrandIds, employeeOrg, unitOrg, scopeOrg, effectiveScopes, canSignIn,
     canView:(user, org) => allows(user, org, 'view'), canUpload, canWriteFor,
     hasView:user => hasPermission(user,'view'), hasUpload:user => hasPermission(user,'upload'),

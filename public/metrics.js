@@ -6,11 +6,13 @@ export function decimalParts(value) {
   return { units: BigInt(match[1] + fraction), digits: fraction.length };
 }
 
-function compareDecimal(value, integer) {
-  const decimal = decimalParts(value);
-  if (!decimal) return null;
-  const boundary = BigInt(integer) * 10n ** BigInt(decimal.digits);
-  return decimal.units === boundary ? 0 : decimal.units > boundary ? 1 : -1;
+function compareDecimal(left, right) {
+  const first = decimalParts(left), second = decimalParts(right);
+  if (!first || !second) return null;
+  const digits = Math.max(first.digits, second.digits);
+  const value = first.units * 10n ** BigInt(digits - first.digits);
+  const boundary = second.units * 10n ** BigInt(digits - second.digits);
+  return value === boundary ? 0 : value > boundary ? 1 : -1;
 }
 
 export function kpiTone(value) {
@@ -24,4 +26,16 @@ export function weightTone(value) {
   const comparison = compareDecimal(value, 100);
   if (comparison === null) return '';
   return comparison === 0 ? 'weight-full' : 'weight-alert';
+}
+
+export function completionTone(value) {
+  const comparison = compareDecimal(value, 100);
+  if (comparison === null) return '';
+  return comparison === 0 ? 'weight-full' : comparison < 0 ? 'kpi-low' : 'kpi-high';
+}
+
+export function contributionTone(value, weight) {
+  const comparison = compareDecimal(value, weight);
+  if (!comparison) return '';
+  return comparison < 0 ? 'kpi-low' : 'kpi-high';
 }

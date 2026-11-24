@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
+import { bootstrap } from './accounts.mjs';
 import { createApp } from './server.mjs';
 
 const demoPassword='CheryDemo2026!';
@@ -34,7 +35,7 @@ function actor(app) {
   }
   async function login(name,password=demoPassword) {
     checked(await send('/auth/csrf/'));
-    return checked(await send('/auth/login/',{method:'POST',body:{email:`${name}@chery.example`,password}})).data;
+    return checked(await send('/auth/login/',{method:'POST',body:{email:`${name}@test.ru`,password}})).data;
   }
   return {send,login};
 }
@@ -55,6 +56,28 @@ async function write(actor,path,method,body) {
   const {tag}=checked(await actor.send(path));
   return actor.send(path,{method,body,tag});
 }
+
+test('Demo data starts in English and legacy demo logins move to test.ru without replacing records',async t=>{
+  const app=setup(t), {api}=app;
+  const people=api.all('SELECT full_name FROM employees');
+  assert.equal(people.length,12);
+  for (const row of [...people,...api.all('SELECT position FROM employees'),...api.all('SELECT name FROM departments'),...api.all('SELECT name FROM teams'),...api.all('SELECT title FROM tasks')]) {
+    assert.doesNotMatch(Object.values(row)[0],/\p{Script=Cyrillic}/u);
+  }
+  const before=api.all('SELECT id,email FROM users ORDER BY email');
+  assert.deepEqual(before.map(row=>row.email),['admin@test.ru','director@test.ru','hr@test.ru','lead@test.ru']);
+  for (const row of before) api.run('UPDATE users SET email=? WHERE id=?',row.email.replace('@test.ru','@chery.example'),row.id);
+  const customUser=api.id();
+  api.run("INSERT INTO users(id,email,role,created_at) VALUES (?,?,'HR',?)",customUser,'additional@chery.example',api.now());
+  const task=api.get('SELECT id FROM tasks LIMIT 1');
+  const editedTitle='Сохранённое изменение';
+  api.run('UPDATE tasks SET title=? WHERE id=?',editedTitle,task.id);
+  bootstrap(api,{demo:true});
+  assert.deepEqual(api.all('SELECT id,email FROM users WHERE id<>? ORDER BY email',customUser),before);
+  assert.equal(api.get('SELECT email FROM users WHERE id=?',customUser).email,'additional@test.ru');
+  assert.equal(api.get('SELECT title FROM tasks WHERE id=?',task.id).title,editedTitle);
+  for (const row of before) assert.equal((await actor(app).login(row.email.split('@')[0])).id,row.id);
+});
 
 test('Deleting a login protects the last administrator, revokes existing access and keeps the employee',async t=>{
   const app=setup(t), admin=actor(app), lead=actor(app), hr=actor(app);
@@ -107,7 +130,7 @@ test('HR archives within its brand and can delete only safe records with a separ
   const departmentPath=`/org/departments/${department.id}/`;
   const team=checked(await hr.send('/org/teams/',{method:'POST',body:{department_id:department.id,code:'Lifecycle',name:'Lifecycle'}}),201).data;
   const teamPath=`/org/teams/${team.id}/`;
-  const addWorker=(full_name,effective_from='2026-10-01')=>hr.send('/employees/',{method:'POST',body:{full_name,assignment:{team_id:team.id,category:'BUSINESS',effective_from}}});
+  const addWorker=(full_name,effective_from='2026-10-01')=>hr.send('/employees/',{method:'POST',body:{full_name,position:'Sales Specialist',assignment:{team_id:team.id,category:'BUSINESS',effective_from}}});
   const workers=(await Promise.all([addWorker('First Worker'),addWorker('Second Worker')])).map(reply=>checked(reply,201).data);
   assert.ok(workers.every(row=>/^\d{6,}$/.test(row.employee_key)));
   assert.equal(BigInt(workers[1].employee_key)-BigInt(workers[0].employee_key),1n);
@@ -154,4 +177,112 @@ test('HR archives within its brand and can delete only safe records with a separ
   assert.equal((await hr.login('hr')).delete_records,false);
   const retained=await addDepartment(hr,tenet.id,'Retained');
   checked(await write(hr,`/org/departments/${retained.id}/`,'DELETE'),403,'DELETE_RECORDS_FORBIDDEN');
+});
+
+async function auditPath(actor,code,objectId) {
+  const result=checked(await actor.send(`/audit-events/?event_code=${code}&object_id=${objectId}`)).data.results;
+  assert.ok(result.length,code);
+  return `/audit-events/${result[0].id}/`;
+}
+
+test('Audit task recovery checks scope, weight, and period, and preserves the archived task and event',async t=>{
+  const app=setup(t), admin=actor(app), hr=actor(app);
+  await admin.login('admin');
+  const month='2026-10', plan=`/months/${month}/employees/000422/tasks/`;
+  const [task,companion]=checked(await admin.send(plan)).data.results;
+  const resource=`${plan}${task.task_key}/`, remaining=`${plan}${companion.task_key}/`;
+  checked(await write(admin,resource,'DELETE'),204);
+  checked(await admin.send(resource),404);
+  const path=await auditPath(admin,'TASK_ARCHIVED',task.task_key), command=`${path}restore/`;
+  const original=checked(await admin.send(path)).data;
+  assert.deepEqual(original.recovery,{available:true,reason:null});
+  assert.equal(original.delta.before.title,task.title);
+  const [brand]=original.brand_ids;
+  const other=checked(await admin.send('/org/brands/')).data.results.find(row=>row.id!==brand);
+  const hrId=checked(await admin.send('/users/?q=hr@')).data.results[0].id;
+  const hrPath=`/users/${hrId}/`;
+  await hr.login('hr');
+  checked(await hr.send(path),403);
+  checked(await write(admin,hrPath,'PATCH',{audit_access:true,brand_ids:[other.id]}));
+  await hr.login('hr');
+  checked(await hr.send(path),404);
+  checked(await hr.send(command,{method:'POST',body:{}}),404);
+  checked(await write(admin,hrPath,'PATCH',{brand_ids:[brand]}));
+  const reviewer=await hr.login('hr');
+  assert.equal(checked(await hr.send(path)).data.recovery.available,true);
+  checked(await write(admin,remaining,'PATCH',{weight_pct:'100.00'}));
+  assert.equal(checked(await hr.send(path)).data.recovery.available,false);
+  checked(await hr.send(command,{method:'POST',body:{}}),409,'WEIGHT_TOTAL_EXCEEDED');
+  const ready=`/months/${month}/readiness/?brand_id=${brand}`;
+  const {tag}=checked(await admin.send(ready));
+  const approval=checked(await admin.send('/workbooks/exports/',{method:'POST',tag,key:randomUUID(),body:{kind:'summary',month,brand_id:brand,approval:true}}),202).data;
+  checked(await admin.send(`/months/${month}/lock/`,{method:'POST',tag,body:{brand_id:brand,approval_export_id:approval.id,approval_date:'2026-11-23'}}));
+  checked(await hr.send(command,{method:'POST',body:{}}),409,'PERIOD_LOCKED');
+  const locked=checked(await admin.send(ready));
+  checked(await admin.send(`/months/${month}/reopen/`,{method:'POST',tag:locked.tag,body:{brand_id:brand,reason:'Test correction'}}));
+  checked(await write(admin,remaining,'PATCH',{weight_pct:companion.weight_pct}));
+  const restored=checked(await hr.send(command,{method:'POST',body:{reason:'Accidental archive'}})).data;
+  const updated=checked(await admin.send(resource)).data;
+  assert.equal(restored.event_id,original.id);
+  assert.equal(updated.task_key,task.task_key);
+  assert.equal(updated.title,task.title);
+  assert.equal(updated.completion_pct,task.completion_pct);
+  assert.equal(updated.weight_pct,task.weight_pct);
+  assert.equal(updated.row_version,task.row_version+2);
+  const after=checked(await admin.send(path)).data;
+  assert.equal(after.recovery.available,false);
+  assert.deepEqual(after.delta,original.delta);
+  const recovery=checked(await admin.send(await auditPath(admin,'AUDIT_RESTORED',task.task_key))).data;
+  assert.equal(recovery.actor_id,reviewer.id);
+  assert.equal(recovery.reason,'Accidental archive');
+  assert.equal(recovery.delta.original_event_id,original.id);
+  checked(await write(admin,resource,'DELETE'),204);
+  checked(await hr.send(command,{method:'POST',body:{}}),409,'AUDIT_RESTORE_CONFLICT');
+});
+
+test('Audit recovers original employee and department snapshots without overwriting reassigned codes',async t=>{
+  const app=setup(t), admin=actor(app);
+  await admin.login('admin');
+  const {id:brand_id}=checked(await admin.send('/org/brands/')).data.results[0];
+  const addDepartment=()=>admin.send('/org/departments/',{method:'POST',body:{brand_id,code:'Recovery',name:'Recovery department'}});
+  const department=checked(await addDepartment(),201).data;
+  const departmentPath=`/org/departments/${department.id}/`;
+  const team=checked(await admin.send('/org/teams/',{method:'POST',body:{department_id:department.id,code:'Recovery',name:'Recovery team'}}),201).data;
+  const worker=checked(await admin.send('/employees/',{method:'POST',body:{full_name:'Recovery sample',position:'Specialist',
+    assignment:{team_id:team.id,category:'BUSINESS',effective_from:'2027-01-15'}}}),201).data;
+  const workerPath=`/employees/${worker.employee_key}/`;
+  const creation=await auditPath(admin,'EMPLOYEE_CREATED',worker.id);
+  assert.equal(checked(await admin.send(creation)).data.recovery.available,false);
+  checked(await admin.send(`${creation}restore/`,{method:'POST',body:{}}),409,'AUDIT_RESTORE_UNAVAILABLE');
+  checked(await admin.send(`${workerPath}assignments/${worker.last_assignment.id}/`,{method:'DELETE',tag:checked(await admin.send(workerPath)).tag}),204);
+  const archived=checked(await write(admin,workerPath,'PATCH',{archived_at:true})).data;
+  checked(await write(admin,workerPath,'DELETE'),204);
+  const deleted=await auditPath(admin,'EMPLOYEE_DELETED',worker.id);
+  checked(await admin.send(`${deleted}restore/`,{method:'POST',body:{}}));
+  const employee=checked(await admin.send(workerPath)).data;
+  assert.equal(employee.id,worker.id);
+  assert.equal(employee.employee_key,worker.employee_key);
+  assert.equal(employee.position,worker.position);
+  assert.equal(employee.archived_at,archived.archived_at);
+  const archive=await auditPath(admin,'EMPLOYEE_ARCHIVED',worker.id);
+  checked(await admin.send(`${archive}restore/`,{method:'POST',body:{}}));
+  assert.equal(checked(await admin.send(workerPath)).data.archived_at,null);
+  const teamPath=`/org/teams/${team.id}/`;
+  checked(await write(admin,teamPath,'PATCH',{archived_at:true}));
+  checked(await write(admin,departmentPath,'PATCH',{archived_at:true}));
+  const restoreTeam=await auditPath(admin,'ORG_UNIT_UPDATED',team.id);
+  checked(await admin.send(`${restoreTeam}restore/`,{method:'POST',body:{}}),409,'PARENT_ARCHIVED');
+  const restoreParent=await auditPath(admin,'ORG_UNIT_UPDATED',department.id);
+  checked(await admin.send(`${restoreParent}restore/`,{method:'POST',body:{}}));
+  checked(await admin.send(`${restoreTeam}restore/`,{method:'POST',body:{}}));
+  assert.equal(checked(await admin.send(teamPath)).data.archived_at,null);
+  checked(await write(admin,teamPath,'DELETE'),204);
+  checked(await write(admin,departmentPath,'DELETE'),204);
+  const restoreDepartment=await auditPath(admin,'ORG_UNIT_DELETED',department.id);
+  const replacement=checked(await addDepartment(),201).data;
+  assert.notEqual(replacement.id,department.id);
+  checked(await admin.send(`${restoreDepartment}restore/`,{method:'POST',body:{}}),409,'AUDIT_RESTORE_CONFLICT');
+  checked(await write(admin,`/org/departments/${replacement.id}/`,'DELETE'),204);
+  checked(await admin.send(`${restoreDepartment}restore/`,{method:'POST',body:{}}));
+  assert.equal(checked(await admin.send(departmentPath)).data.name,department.name);
 });

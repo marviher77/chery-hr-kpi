@@ -1,6 +1,6 @@
-import { normalizeTaskValue, taskPerformance } from './public/task-math.js';
+import { importedTaskResult, normalizeTaskValue, taskPerformance } from './public/task-math.js';
 
-const ORG_TYPES = {
+export const ORG_TYPES = {
   brands: { parent: null },
   departments: { parent: 'brand_id', parentTable: 'brands' },
   teams: { parent: 'department_id', parentTable: 'departments' },
@@ -225,6 +225,11 @@ export function domain(api) {
 
   const scopeChanged=(...brands)=>api.bumpScope(brands);
 
+  function employeeScopeChanged(employeeId,brandId) {
+    const historical = all('SELECT DISTINCT d.brand_id FROM assignments a JOIN teams t ON t.id=a.team_id JOIN departments d ON d.id=t.department_id WHERE a.employee_id=?',employeeId);
+    scopeChanged(brandId,...historical.map(area=>area.brand_id));
+  }
+
   function requireDeletion(user,org) {
     if (!api.access.canDeleteRecords(user,org)) fail(403,'DELETE_RECORDS_FORBIDDEN','У вас нет права удалять кадровые записи.');
   }
@@ -356,13 +361,14 @@ export function domain(api) {
     const rows = all('SELECT * FROM employees').map(employeePayload).filter(row =>
       visible(user,row.org) && (api.access.isStaff(user) || row.is_active) && (!row.archived_at || includeArchived)
       && (active === undefined ? (includeInactive || row.is_active || row.archived_at && includeArchived) : row.is_active === active)
-      && orgFilter(row, query) && (search(row.employee_key, query.q) || search(row.full_name, query.q)));
+      && orgFilter(row, query) && (search(row.employee_key, query.q) || search(row.full_name, query.q) || search(row.position??'',query.q)));
     return api.page(sorted(rows, query.ordering, ['full_name', 'employee_key'], 'employee_key'), query);
   });
 
   route('POST', '/employees/', ctx => tx(() => {
-    fields(ctx.body, ['employee_key', 'full_name', 'assignment']);
+    fields(ctx.body, ['employee_key', 'full_name', 'position', 'assignment']);
     const name = text(ctx.body.full_name, 'full_name', 240);
+    const position = text(ctx.body.position, 'position', 200);
     const org=managedOrg(ctx.user,'teams',ctx.body.assignment?.team_id);
     const input = assignmentFields(ctx.body.assignment);
     const explicitKey=Object.hasOwn(ctx.body,'employee_key');
@@ -371,10 +377,10 @@ export function domain(api) {
     if (existing) fail(409, 'EMPLOYEE_KEY_EXISTS', 'Этот табельный ключ уже используется.');
     if (explicitKey) reserveEmployeeNumber(key);
     const employeeId = id();
-    run('INSERT INTO employees(id,employee_key,full_name,directory_brand_id,version) VALUES(?,?,?,?,1)', employeeId,key,name,org.brand_id);
+    run('INSERT INTO employees(id,employee_key,full_name,position,directory_brand_id,version) VALUES(?,?,?,?,?,1)', employeeId,key,name,position,org.brand_id);
     const assignment = insertAssignment(ctx, employeeId, input);
     scopeChanged(assignment.brand_id);
-    ctx.audit('EMPLOYEE_CREATED', 'employee', employeeId, { employee_key: key, full_name: name, assignment },null,[assignment.brand_id]);
+    ctx.audit('EMPLOYEE_CREATED', 'employee', employeeId, { employee_key: key, full_name: name, position, assignment },null,[assignment.brand_id]);
     const row = employeePayload(employee(key));
     return ctx.reply(row, 201, { ETag: etag(row.version) });
   }), { hr: true });
@@ -387,11 +393,12 @@ export function domain(api) {
   });
 
   route('PATCH', employeePath, ctx => tx(() => {
-    fields(ctx.body, ['full_name','archived_at']);
+    fields(ctx.body, ['full_name','position','archived_at']);
     const row = employee(ctx.params.employee_key);
     const org=managedEmployee(ctx.user,row);
     requireMatch(etag(row.version), ctx.match);
     const fullName = Object.hasOwn(ctx.body, 'full_name') ? text(ctx.body.full_name, 'full_name', 240) : row.full_name;
+    const position = Object.hasOwn(ctx.body, 'position') ? text(ctx.body.position, 'position', 200) : row.position;
     let archivedAt=row.archived_at;
     if (Object.hasOwn(ctx.body,'archived_at')) {
       const archive=ctx.body.archived_at;
@@ -401,11 +408,11 @@ export function domain(api) {
       }
       archivedAt=archive?(archivedAt??now()):null;
     }
-    if (fullName!==row.full_name || archivedAt!==row.archived_at) {
-      run('UPDATE employees SET full_name=?,archived_at=?,version=version+1 WHERE id=?',fullName,archivedAt,row.id);
-      scopeChanged(org?.brand_id,...all('SELECT DISTINCT d.brand_id FROM assignments a JOIN teams t ON t.id=a.team_id JOIN departments d ON d.id=t.department_id WHERE a.employee_id=?',row.id).map(area=>area.brand_id));
+    if (fullName!==row.full_name || position!==row.position || archivedAt!==row.archived_at) {
+      run('UPDATE employees SET full_name=?,position=?,archived_at=?,version=version+1 WHERE id=?',fullName,position,archivedAt,row.id);
+      employeeScopeChanged(row.id,org?.brand_id);
       const event=archivedAt!==row.archived_at?(archivedAt?'EMPLOYEE_ARCHIVED':'EMPLOYEE_RESTORED'):'EMPLOYEE_UPDATED';
-      ctx.audit(event,'employee',row.id,{before:{full_name:row.full_name,archived_at:row.archived_at},after:{full_name:fullName,archived_at:archivedAt}},null,[org?.brand_id]);
+      ctx.audit(event,'employee',row.id,{before:{full_name:row.full_name,position:row.position,archived_at:row.archived_at},after:{full_name:fullName,position,archived_at:archivedAt}},null,[org?.brand_id]);
     }
     const updated = employeePayload(employee(row.employee_key));
     return ctx.reply(updated, 200, { ETag: etag(updated.version) });
@@ -419,7 +426,7 @@ export function domain(api) {
     reserveEmployeeNumber(row.employee_key);
     deleteUnlinked('employees',row.id);
     scopeChanged(org?.brand_id);
-    ctx.audit('EMPLOYEE_DELETED','employee',row.id,{employee_key:row.employee_key,full_name:row.full_name},null,[org?.brand_id]);
+    ctx.audit('EMPLOYEE_DELETED','employee',row.id,{employee_key:row.employee_key,full_name:row.full_name,position:row.position,before:row},null,[org?.brand_id]);
     return ctx.reply(null,204);
   }), { hr: true });
 
@@ -521,10 +528,12 @@ export function domain(api) {
   }
 
   function taskPayload(row, employeeKey) {
+    const source=importedTaskResult(row);
     return {
       task_key: row.id, employee_key: employeeKey, month: row.month, title: row.title, description: row.description,
       weight_pct: row.weight_pct, ...taskPerformance(row), value_target:row.value_target??null, value_fact:row.value_fact??null,
       calc_mode:row.calc_mode??'LEGACY',
+      ...(source?.active?{source_target:source.target,source_fact:source.fact,excel_result:true}:{}),
       row_version: row.version, created_by: row.created_by, updated_by: row.updated_by,
       created_at: row.created_at, updated_at: row.updated_at,
     };
@@ -541,10 +550,11 @@ export function domain(api) {
     return result;
   }
 
-  function allowedTaskAssignment(employeeId, month) {
-    const reportingAssignment = monthAssignment(employeeId, month);
-    if (!reportingAssignment) return null;
-    return assignmentAt(employeeId) ?? reportingAssignment;
+  function positionForTeam(record, teamId, current) {
+    if (!record.position) return null;
+    const latest = current ?? get(`SELECT team_id FROM assignments WHERE employee_id=? AND effective_from<=?
+      ORDER BY effective_from DESC LIMIT 1`, record.id, today());
+    return !latest || latest.team_id === teamId ? record.position : null;
   }
 
   function activeTasks(month, employeeId) {
@@ -557,16 +567,23 @@ export function domain(api) {
   }
 
   function taskEditability(user,org,attribution,employeeId) {
+    if (api.access.isEmployee(user)) return Boolean(attribution && api.access.ownsEmployee(user,employeeId));
     return Boolean(attribution && mayUseBrand(user,attribution.brand_id,'upload') && api.access.canWriteFor(user,org,employeeId));
+  }
+
+  function taskVisible(user,org,employeeId) {
+    return api.access.isEmployee(user) ? api.access.ownsEmployee(user,employeeId) : visible(user,org);
   }
 
   function taskSet(user, month, employeeKey, write = false) {
     period(month);
     const record = employee(employeeKey);
+    const selfOnly=api.access.isEmployee(user);
+    if (selfOnly && !api.access.ownsEmployee(user,record.id)) notFound();
     const snapshot=api.periods.currentSnapshots(month,record.id)[0];
     if (snapshot) {
       const area=snapshot.org;
-      if (!(write ? api.access.canWriteFor(user,area,record.id) : visible(user,area))) notFound();
+      if (!selfOnly && !(write ? api.access.canWriteFor(user,area,record.id) : visible(user,area))) notFound();
       if (write) fail(409, 'PERIOD_LOCKED', 'Месяц закрыт. Изменение задач недоступно.');
       return {record,org:area,monthRecord:api.periods.brandMonth(month,area.brand_id),version:snapshot.period_employee_version,
         snapshot,rows:snapshot.tasks,canView:true,canEdit:false};
@@ -575,10 +592,10 @@ export function domain(api) {
     const org=orgForAssignment(assignmentAt(record.id)) ?? attributed;
     if (!attributed) notFound();
     const monthRecord=api.periods.brandMonth(month,attributed.brand_id);
-    const canView=visible(user,org) && mayUseBrand(user,attributed.brand_id,'view');
+    const canView=taskVisible(user,org,record.id) && (selfOnly || mayUseBrand(user,attributed.brand_id,'view'));
     const canEdit=monthRecord.status==='OPEN' && taskEditability(user,org,attributed,record.id);
     if (write) {
-      if (!api.access.canUpload(user,org) || !mayUseBrand(user,attributed.brand_id,'upload')) {
+      if (!selfOnly && (!api.access.canUpload(user,org) || !mayUseBrand(user,attributed.brand_id,'upload'))) {
         if (!canView) notFound();
         fail(403,'UPLOAD_FORBIDDEN','Загрузка и изменение задач для этой области недоступны.');
       }
@@ -605,24 +622,32 @@ export function domain(api) {
     const description = Object.hasOwn(input,'description') ? text(input.description, 'description', 4000, { allowEmpty: true })
       : previous?.description ?? '';
     const weight_pct = Object.hasOwn(input,'weight_pct') || !previous ? weight(input.weight_pct) : previous.weight_pct;
-    const measured=previous?.calc_mode==='VALUES' || Object.hasOwn(input,'value_target') || Object.hasOwn(input,'value_fact');
-    if (!measured) {
-      const completion_pct=Object.hasOwn(input,'completion_pct') ? (input.completion_pct===null?null:decimal(input.completion_pct,'completion_pct',16)) : previous?.completion_pct??null;
-      return {title,description,weight_pct,completion_pct,value_target:null,value_fact:null,calc_mode:'LEGACY'};
-    }
-    if (input.completion_pct!=null) invalid('completion_pct','При заполнении плана и факта выполнение рассчитывается автоматически.');
-    const values={};
-    for (const field of ['value_target','value_fact']) {
-      try { values[field]=Object.hasOwn(input,field)?normalizeTaskValue(input[field]):previous?.[field]??null; }
+    const source=previous?importedTaskResult(previous):null;
+    function measurement(field) {
+      try { return Object.hasOwn(input,field)?normalizeTaskValue(input[field]):previous?.[field]??null; }
       catch (error) { invalid(field,error.message); }
     }
-    const next={title,description,weight_pct,...values,calc_mode:'VALUES'};
+    function completion() {
+      return Object.hasOwn(input,'completion_pct') ? (input.completion_pct===null?null:decimal(input.completion_pct,'completion_pct',16)) : previous?.completion_pct??null;
+    }
+    if (source?.active && weight_pct===previous.weight_pct && completion()===previous.completion_pct &&
+      ['value_target','value_fact'].every(field=>measurement(field)===previous[field])) {
+      const {completion_pct,value_target,value_fact,calc_mode,source_result}=previous;
+      return {title,description,weight_pct,completion_pct,value_target,value_fact,calc_mode,source_result};
+    }
+    const source_result=source?.active?JSON.stringify({...source,active:false}):previous?.source_result??null;
+    const measured=previous?.calc_mode==='VALUES' || Object.hasOwn(input,'value_target') || Object.hasOwn(input,'value_fact');
+    if (!measured) {
+      return {title,description,weight_pct,completion_pct:completion(),value_target:null,value_fact:null,calc_mode:'LEGACY',source_result};
+    }
+    if (input.completion_pct!=null) invalid('completion_pct','При заполнении плана и факта выполнение рассчитывается автоматически.');
+    const next={title,description,weight_pct,value_target:measurement('value_target'),value_fact:measurement('value_fact'),calc_mode:'VALUES',source_result};
     return {...next,completion_pct:taskPerformance(next).completion_pct};
   }
 
-  function total(rows) {
+  function total(rows, previous) {
     const value = rows.reduce((sum, row) => sum + cents(row.weight_pct), 0n);
-    if (value > 10000n) fail(409, 'WEIGHT_TOTAL_EXCEEDED', 'Сумма весов задач превышает 100%.');
+    if (value > 10000n && value > previous.reduce((sum,row)=>sum+cents(row.weight_pct),0n)) fail(409, 'WEIGHT_TOTAL_EXCEEDED', 'Сумма весов задач превышает 100%.');
     return percentage(value);
   }
 
@@ -634,18 +659,40 @@ export function domain(api) {
     return taskVersion(month, employeeId);
   }
 
+  function archivedTaskRecovery(user,event) {
+    const task=get('SELECT * FROM tasks WHERE id=?',event.object_id);
+    const before=event.delta.before;
+    if (!task?.archived_at || task.archived_at!==event.delta.archived_at || task.id!==before?.task_key ||
+      task.month!==before.month || task.version!==before.row_version+1) {
+      fail(409,'AUDIT_RESTORE_CONFLICT','Запись изменилась после события или уже восстановлена.');
+    }
+    const set=taskSet(user,task.month,before.employee_key,true);
+    if (set.record.id!==task.employee_id || set.record.archived_at) {
+      fail(409,'AUDIT_RESTORE_CONFLICT','Запись изменилась после события или уже восстановлена.');
+    }
+    total([...set.rows,task],set.rows);
+    return {
+      brandIds:[set.org.brand_id,set.monthRecord.brand_id],
+      restore(actor) {
+        run('UPDATE tasks SET archived_at=NULL,updated_by=?,updated_at=?,version=version+1 WHERE id=?',actor.id,now(),task.id);
+        bumpTaskSet(task.month,task.employee_id,set.monthRecord);
+        return taskPayload(get('SELECT * FROM tasks WHERE id=?',task.id),set.record.employee_key);
+      },
+    };
+  }
+
   function storedTask(ctx, month, set, incoming, previous = null) {
     const {record,org,monthRecord}=set;
     const timestamp = now();
     const taskId = previous?.id ?? id();
-    const values=[incoming.title,incoming.description,incoming.weight_pct,incoming.completion_pct,incoming.value_target,incoming.value_fact,incoming.calc_mode];
+    const values=[incoming.title,incoming.description,incoming.weight_pct,incoming.completion_pct,incoming.value_target,incoming.value_fact,incoming.calc_mode,incoming.source_result];
     if (previous) {
       if (Object.keys(incoming).every(field => previous[field] === incoming[field])) return { row: previous, changed: false };
-      run(`UPDATE tasks SET title=?,description=?,weight_pct=?,completion_pct=?,value_target=?,value_fact=?,calc_mode=?,updated_by=?,updated_at=?,version=version+1 WHERE id = ?`,
+      run(`UPDATE tasks SET title=?,description=?,weight_pct=?,completion_pct=?,value_target=?,value_fact=?,calc_mode=?,source_result=?,updated_by=?,updated_at=?,version=version+1 WHERE id = ?`,
         ...values, ctx.user.id, timestamp, taskId);
     } else {
-      run(`INSERT INTO tasks(id,month,employee_id,title,description,weight_pct,completion_pct,value_target,value_fact,calc_mode,created_by,updated_by,created_at,updated_at,version)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, taskId, month, record.id, ...values, ctx.user.id, ctx.user.id, timestamp, timestamp);
+      run(`INSERT INTO tasks(id,month,employee_id,title,description,weight_pct,completion_pct,value_target,value_fact,calc_mode,source_result,created_by,updated_by,created_at,updated_at,version)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)`, taskId, month, record.id, ...values, ctx.user.id, ctx.user.id, timestamp, timestamp);
     }
     const updated = get('SELECT * FROM tasks WHERE id = ?', taskId);
     ctx.audit(previous ? 'TASK_UPDATED' : 'TASK_CREATED', 'task', taskId, {
@@ -672,7 +719,7 @@ export function domain(api) {
         additions.push({ previous: null, data: taskFields(input, null) });
       }
     }
-    const finalWeight = total([...set.rows.map(row => updates.get(row.id)?.data ?? row), ...additions.map(item => item.data)]);
+    const finalWeight = total([...set.rows.map(row => updates.get(row.id)?.data ?? row), ...additions.map(item => item.data)],set.rows);
     return { set, finalWeight, plan: [...updates.values(), ...additions] };
   }
 
@@ -701,7 +748,7 @@ export function domain(api) {
       { ETag: etag(set.version) });
   }
 
-  route('GET', monthsPath, nestedTaskList);
+  route('GET', monthsPath, nestedTaskList, {employee:true});
   route('POST', monthsPath, ctx => tx(() => {
     const { month, employee_key } = ctx.params;
     const set = taskSet(ctx.user, month, employee_key, true);
@@ -740,9 +787,10 @@ export function domain(api) {
 
   route('GET', taskPath, ctx => {
     const { set, task } = getTask(ctx);
-    const row = {...(set.snapshot ? task : taskPayload(task, ctx.params.employee_key)),can_edit:set.canEdit};
+    const row = {...(set.snapshot ? task : taskPayload(task, ctx.params.employee_key)),can_edit:set.canEdit,
+      ...(api.access.isEmployee(ctx.user)?{full_name:set.snapshot?.full_name??set.record.full_name}:{})};
     return ctx.reply(row, 200, { ETag: etag(row.row_version) });
-  });
+  }, {employee:true});
 
   route('PATCH', taskPath, ctx => tx(() => {
     const { month, employee_key, task_key } = ctx.params;
@@ -753,7 +801,7 @@ export function domain(api) {
     const updated = result.updated[0];
     return ctx.reply({ ...updated, period_employee_version: result.period_employee_version, total_weight_pct: result.total_weight_pct },
       200, { ETag: etag(updated.row_version) });
-  }));
+  }), {employee:true});
 
   route('DELETE', taskPath, ctx => tx(() => {
     const { month, employee_key } = ctx.params;
@@ -776,20 +824,42 @@ export function domain(api) {
     const rows=all('SELECT * FROM employees ORDER BY employee_key,id').flatMap(record=>{
       if (locks.has(record.id)) return [];
       const attributed=orgForAssignment(monthAssignment(record.id,value));
-      const org=orgForAssignment(assignmentAt(record.id)) ?? attributed;
+      const current=assignmentAt(record.id);
+      const org=orgForAssignment(current) ?? attributed;
       if (!attributed || states.get(attributed.brand_id)?.status!=='OPEN' || !taskEditability(user,org,attributed,record.id)) return [];
       const show=visible(user,org) && mayUseBrand(user,attributed.brand_id,'view');
-      if (!search(record.employee_key,query.q) && !(show && search(record.full_name,query.q))) return [];
-      return [{employee_key:record.employee_key,full_name:show?record.full_name:null,org:show?org:null,
+      const position=show?positionForTeam(record,attributed.team_id,current):null;
+      if (!search(record.employee_key,query.q) && !(show && (search(record.full_name,query.q)||search(position??'',query.q)))) return [];
+      return [{employee_key:record.employee_key,full_name:show?record.full_name:null,position,org:show?org:null,
         is_self:record.id===user.employee_id,can_edit:true,period_employee_version:taskVersion(value,record.id)}];
     });
     return api.page(rows,query);
   });
 
+  function ownTaskMonths(user,query) {
+    queryFields(query, ['year','status']);
+    if (query.year && !/^\d{4}$/.test(query.year)) invalid('year','Укажите год в формате ГГГГ.');
+    if (query.status && !['OPEN','LOCKED'].includes(query.status)) invalid('status','Неизвестное состояние периода.');
+    if (query.ordering && !['month','-month'].includes(query.ordering)) invalid('ordering','Недопустимое поле сортировки.');
+    const order=query.ordering==='month'?'ASC':'DESC';
+    const months=all(`SELECT DISTINCT month FROM tasks WHERE employee_id=? AND archived_at IS NULL ORDER BY month ${order}`,user.employee_id);
+    const rows=months.flatMap(({month})=>{
+      const snapshot=api.periods.currentSnapshots(month,user.employee_id)[0];
+      const org=snapshot?.org ?? orgForAssignment(monthAssignment(user.employee_id,month));
+      const state=org && api.periods.brandMonth(month,org.brand_id);
+      if (!state || state.status==='LOCKED' && !snapshot) return [];
+      if (query.year && !month.startsWith(query.year+'-') || query.status && query.status!==state.status) return [];
+      return [{month,status:state.status,publication_version:snapshot?.publication_version??null}];
+    });
+    return api.page(rows,query);
+  }
+
   route('GET', '/tasks/', ({ user, query }) => {
-    queryFields(query, ['month', 'employee_key', 'brand_id', 'department_id', 'team_id', 'category', 'q', 'missing_fact', 'readiness', 'publication_version']);
+    queryFields(query, ['month', 'employee_key', 'brand_id', 'department_id', 'team_id', 'category', 'q', 'missing_fact', 'readiness', 'publication_version', 'include_employee_totals']);
     const month = period(query.month);
     const missing = boolean(query.missing_fact, 'missing_fact');
+    const includeTotals = boolean(query.include_employee_totals, 'include_employee_totals');
+    const selfOnly=api.access.isEmployee(user);
     if (query.category && !['BUSINESS', 'SUPPORT'].includes(query.category)) invalid('category', 'Неизвестная категория.');
     if (query.readiness && !['MISSING', 'COMPLETE'].includes(query.readiness)) invalid('readiness', 'Неизвестное состояние заполнения.');
     let archived=false, snapshots;
@@ -804,24 +874,29 @@ export function domain(api) {
       snapshots=all('SELECT payload FROM month_results WHERE publication_id=?',release.id).map(row=>JSON.parse(row.payload));
       archived=true;
     } else {
-      snapshots=api.periods.currentSnapshots(month.month);
+      snapshots=api.periods.currentSnapshots(month.month,selfOnly?user.employee_id:null);
+      if (selfOnly) snapshots=snapshots.slice(0,1);
     }
-    const rows=snapshots.filter(snapshot=>visible(user,snapshot.org))
-      .flatMap(snapshot=>snapshot.tasks.map(task=>({...task,employee_id:snapshot.employee_id,full_name:snapshot.full_name,org:snapshot.org,
+    const rows=snapshots.filter(snapshot=>taskVisible(user,snapshot.org,snapshot.employee_id))
+      .flatMap(snapshot=>snapshot.tasks.map(task=>({...task,employee_id:snapshot.employee_id,full_name:snapshot.full_name,position:snapshot.position??null,org:snapshot.org,
         category:snapshot.category,period_employee_version:snapshot.period_employee_version,can_edit:false,
         month_status:'LOCKED',publication_version:snapshot.publication_version})));
     if (!archived) {
       const locked=new Set(snapshots.map(row=>row.employee_id));
       const states=new Map(api.periods.monthStates(month.month).map(state=>[state.brand_id,state]));
       const employees = all(`SELECT DISTINCT e.* FROM employees e JOIN tasks t ON t.employee_id = e.id
-        WHERE t.month = ? AND t.archived_at IS NULL`, month.month);
+        WHERE t.month = ? AND t.archived_at IS NULL${selfOnly?' AND e.id=?':''}`, month.month, ...(selfOnly?[user.employee_id]:[]));
       for (const record of employees) {
         if (locked.has(record.id)) continue;
-        const attributed=orgForAssignment(monthAssignment(record.id,month.month));
-        const assignment=allowedTaskAssignment(record.id,month.month);
-        const org=orgForAssignment(assignment);
-        if (!attributed || states.get(attributed.brand_id)?.status!=='OPEN' || !visible(user,org) || !mayUseBrand(user,attributed.brand_id,'view')) continue;
-        rows.push(...activeTasks(month.month, record.id).map(task => ({ ...taskPayload(task, record.employee_key), employee_id: record.id, full_name: record.full_name,
+        const reportingAssignment=monthAssignment(record.id,month.month);
+        const attributed=orgForAssignment(reportingAssignment);
+        const current=assignmentAt(record.id);
+        const assignment=current??reportingAssignment;
+        const org=orgForAssignment(current)??attributed;
+        if (!attributed || states.get(attributed.brand_id)?.status!=='OPEN' || !taskVisible(user,org,record.id) ||
+          !selfOnly && !mayUseBrand(user,attributed.brand_id,'view')) continue;
+        const position=positionForTeam(record,attributed.team_id,current);
+        rows.push(...activeTasks(month.month, record.id).map(task => ({ ...taskPayload(task, record.employee_key), employee_id: record.id, full_name: record.full_name, position,
           org, category: assignment?.category ?? null, period_employee_version: taskVersion(month.month, record.id),
           can_edit:taskEditability(user,org,attributed,record.id),month_status:'OPEN',publication_version:null })));
       }
@@ -829,11 +904,18 @@ export function domain(api) {
     let showMissing = missing;
     if (query.readiness) showMissing = query.readiness === 'MISSING';
     const filtered = rows.filter(row => orgFilter(row, query) && (!query.employee_key || row.employee_key === query.employee_key)
-      && (search(row.title, query.q) || search(row.full_name, query.q) || search(row.employee_key, query.q))
+      && (search(row.title, query.q) || search(row.full_name, query.q) || search(row.employee_key, query.q) || search(row.position??'',query.q))
       && (showMissing === undefined || (row.completion_pct === null) === showMissing));
-    return api.page(sorted(filtered, query.ordering, ['title', 'weight_pct', 'full_name', 'updated_at'], 'task_key'), query);
-  });
+    const page = api.page(sorted(filtered, query.ordering, ['title', 'weight_pct', 'full_name', 'updated_at'], 'task_key'), query);
+    if (includeTotals && page.results.length) {
+      const reportRows = selfOnly ? [api.reports.monthlyEmployee(user,month.month,page.results[0].employee_key)] :
+        archived ? snapshots : api.reports.monthly(user, month.month).rows;
+      const totals = new Map(reportRows.map(({employee_id,total_weight_pct,kpi_pct})=>[employee_id,{total_weight_pct,kpi_pct}]));
+      for (const task of page.results) task.employee_totals = totals.get(task.employee_id) ?? null;
+    }
+    return page;
+  }, {employee:true});
 
   api.domain={assignmentAt,monthAssignment,orgForAssignment,visible,taskPayload,taskVersion,validateTaskRows,applyTaskRows,
-    getTaskImportContext,staffImportContext,taskEditability,mayUseBrand};
+    getTaskImportContext,staffImportContext,taskEditability,mayUseBrand,ownTaskMonths,employeePayload,employeeScopeChanged,archivedTaskRecovery};
 }

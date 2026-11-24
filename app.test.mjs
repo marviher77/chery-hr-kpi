@@ -58,7 +58,7 @@ function agent() {
     },
     async login(role='hr') {
       await this.send('/auth/csrf/');
-      const result=await this.send('/auth/login/',{method:'POST',body:{email:`${role}@chery.example`,password:'CheryDemo2026!'}});
+      const result=await this.send('/auth/login/',{method:'POST',body:{email:`${role}@test.ru`,password:'CheryDemo2026!'}});
       assert.equal(result.status,200,JSON.stringify(result.data));
       return this;
     }
@@ -99,6 +99,20 @@ test('Role boundaries apply to lists, task IDs, own writes, reports and audit', 
   assert.ok(denied.results.every(row=>row.errors.every(error=>!/директор|Мария|JELAND/i.test(error.message))));
 });
 
+test('Task groups report unfiltered month totals on a filtered page, within task-view permissions', async () => {
+  const lead=await agent().login('lead');
+  const base=`/tasks/?month=${taskMonth}&employee_key=000421`;
+  const original=okay(await lead.send(base));
+  assert.equal(original.count,2);
+  assert.ok(original.results.every(row=>!Object.hasOwn(row,'employee_totals')));
+  const filtered=okay(await lead.send(`${base}&include_employee_totals=true&q=dealer+network&page_size=1`));
+  assert.equal(filtered.count,1);
+  assert.equal(filtered.results[0].weight_pct,'40.00');
+  assert.deepEqual(filtered.results[0].employee_totals,{total_weight_pct:'100.00',kpi_pct:'104.00'});
+  const denied=okay(await lead.send(`/tasks/?month=${taskMonth}&employee_key=000431&include_employee_totals=true`));
+  assert.deepEqual(denied.results,[]);
+});
+
 test('104% KPI, approval export, immutable release and reopening', async () => {
   const hr=await agent().login();
   const brands=okay(await hr.send('/org/brands/')).results;
@@ -110,12 +124,21 @@ test('104% KPI, approval export, immutable release and reopening', async () => {
   const row=monthly.results.find(item=>item.employee_key==='000421');
   assert.equal(row.kpi_pct,'104.00');
   assert.equal(row.bonus_pct,'20.80');
+  assert.equal(row.position,'Sales Director');
   const readiness=await hr.send(readinessPath);
   okay(readiness);
   const exportResult=okay(await hr.send('/workbooks/exports/',{method:'POST',key:randomUUID(),tag:readiness.tag,body:exportBody}),202);
   const file=okay(await hr.send(`/workbooks/exports/${exportResult.id}/file/`));
-  const extracted=readXlsx(file,'Summary');
-  assert.ok(extracted.some(line=>line.entries[0]?.value==='000421' && line.entries.some(cell=>cell?.value==='104.00')));
+  const extracted=readXlsx(file,'Overview');
+  assert.equal(extracted.find(line=>line.rowNo===2).entries[10].value,'Monthly');
+  assert.equal(extracted.find(line=>line.rowNo===5).entries[6].value,'September');
+  const approvalRow=extracted.find(line=>line.entries[3]?.value===row.full_name).entries;
+  assert.equal(approvalRow[4].value,'Sales Director');
+  assert.equal(approvalRow[6].value,'1.04');
+  assert.equal(approvalRow[11].percentage,true);
+  assert.equal(approvalRow[11].value,'1.04');
+  assert.equal(approvalRow[12].value,'0.208');
+  assert.equal(approvalRow[16].value,'0.208');
   const employeeTasks=okay(await hr.send(taskPath(closingMonth,'000422'))).results;
   const currentPath=taskPath(closingMonth,'000422',employeeTasks[0].task_key);
   const current=await hr.send(currentPath);
@@ -138,11 +161,18 @@ test('104% KPI, approval export, immutable release and reopening', async () => {
   const snapshots=okay(await hr.send(taskPath(closingMonth,'000421'))).results;
   const task=await hr.send(taskPath(closingMonth,'000421',snapshots[0].task_key));
   assert.equal((await hr.send(taskPath(closingMonth,'000421',snapshots[0].task_key),{method:'PATCH',tag:task.tag,body:{completion_pct:'0.00'}})).status,409);
+  const directoryPath='/employees/000421/';
+  const person=await hr.send(directoryPath);
+  assert.equal(okay(await hr.send(directoryPath,{method:'PATCH',tag:person.tag,body:{position:'  Sales Operations Director  '}})).position,'Sales Operations Director');
+  const quarter=okay(await hr.send(`/reports/quarterly/?quarter=2026-Q3&brand_id=${brand_id}`));
+  assert.equal(quarter.results.find(item=>item.employee_key==='000421').position,'Sales Operations Director');
   const closedReadiness=await hr.send(readinessPath);
   const reopened=okay(await hr.send(`/months/${closingMonth}/reopen/`,{method:'POST',tag:closedReadiness.tag,body:{brand_id,reason:'Контроль исправления'}}));
   assert.equal(reopened.status,'OPEN');
   const historical=okay(await hr.send(`/reports/monthly/?month=${closingMonth}&brand_id=${brand_id}&publication_version=1`));
   assert.equal(historical.results.find(item=>item.employee_key==='000421').kpi_pct,'104.00');
+  assert.equal(historical.results.find(item=>item.employee_key==='000421').position,'Sales Director');
+  assert.equal(okay(await hr.send(point(closingMonth,'000421'))).position,'Sales Operations Director');
   const nextReadiness=await hr.send(readinessPath);
   const newExport=okay(await hr.send('/workbooks/exports/',{method:'POST',key:randomUUID(),tag:nextReadiness.tag,body:exportBody}),202);
   const second=okay(await hr.send(`/months/${closingMonth}/lock/`,{method:'POST',tag:nextReadiness.tag,body:{...lockInput,approval_export_id:newExport.id}}));
@@ -186,14 +216,15 @@ test('Invite link is single-use and role changes revoke existing sessions',async
   const current=employee.assignment || employee.current_assignment || employee;
   const department=current.department_id || current.org?.department_id || employee.org?.department_id;
   assert.ok(department,JSON.stringify(employee));
-  const created=okay(await hr.send('/users/',{method:'POST',body:{email:'newdirector@chery.example',employee_id:employee.id,role:'DIRECTOR',department_id:department,team_id:null}}),201);
+  const created=okay(await hr.send('/users/',{method:'POST',body:{email:'newdirector@test.ru',employee_id:employee.id,role:'DIRECTOR',department_id:department,team_id:null}}),201);
   const invite=okay(await hr.send(`/users/${created.id}/invite/`,{method:'POST'}),201);
   const token=invite.url.split('#')[1];
   const valid={token,new_password:'RallyBoard2026!'};
   await invited.send('/auth/csrf/');
-  okay(await invited.send('/auth/password/activate/',{method:'POST',body:valid}),204);
-  assert.equal((await invited.send('/auth/password/activate/',{method:'POST',body:valid})).status,400);
-  okay(await invited.send('/auth/login/',{method:'POST',body:{email:'NEWDIRECTOR@chery.example',password:valid.new_password}}));
+  const activation=await Promise.all([1,2].map(()=>invited.send('/auth/password/activate/',{method:'POST',body:valid})));
+  assert.deepEqual(activation.map(result=>result.status).sort((left,right)=>left-right),[204,400]);
+  assert.equal(activation.find(result=>result.status===400).data.code,'INVALID_TOKEN');
+  okay(await invited.send('/auth/login/',{method:'POST',body:{email:'NEWDIRECTOR@test.ru',password:valid.new_password}}));
   const account=await hr.send(`/users/${created.id}/`);
   okay(await hr.send(`/users/${created.id}/`,{method:'PATCH',tag:account.tag,body:{is_active:false}}));
   assert.equal((await invited.send('/auth/me/')).status,401);
@@ -201,11 +232,12 @@ test('Invite link is single-use and role changes revoke existing sessions',async
 
 test('Staff workbook validates every row before changing assignments',async()=>{
   const hr=await agent().login();
-  const headers=['employee_key','full_name','brand_code','department_code','team_code','category','effective_from','effective_to'];
-  const valid=['000009','Локальный тест','TENET','SALES','RETAIL','BUSINESS','2026-11-01',null];
-  const invalid=['000010','Локальный тест с ошибкой','TENET','SALES','UNKNOWN','BUSINESS','2026-11-01',null];
-  const upload= async rows=>{
-    const body=createXlsx([{name:'Employees',headers,rows}]);
+  const legacyHeaders=['employee_key','full_name','brand_code','department_code','team_code','category','effective_from','effective_to'];
+  const headers=[...legacyHeaders,'position'];
+  const valid=['000009','Локальный тест','TENET','SALES','RETAIL','BUSINESS','2026-11-01',null,'Sales Specialist'];
+  const invalid=['000010','Локальный тест с ошибкой','TENET','SALES','UNKNOWN','BUSINESS','2026-11-01',null,'Sales Specialist'];
+  const upload= async (rows, columns=headers)=>{
+    const body=createXlsx([{name:'Employees',headers:columns,rows}]);
     const form=new FormData();
     form.set('kind','employees'); form.set('schema_version','1.0'); form.set('file',new Blob([body]),'staff.xlsx');
     return hr.send('/workbooks/imports/',{method:'POST',key:randomUUID(),form});
@@ -215,11 +247,26 @@ test('Staff workbook validates every row before changing assignments',async()=>{
   assert.equal(preview.data.counts.error,1);
   assert.equal((await hr.send('/employees/000009/')).status,404);
   assert.equal((await hr.send(`/workbooks/imports/${preview.data.id}/commit/`,{method:'POST',body:{},tag:preview.tag})).status,409);
+  const missing=okay(await upload([valid.slice(0,-1)],legacyHeaders),202);
+  assert.equal(missing.status,'INVALID');
+  const missingRows=okay(await hr.send(`/workbooks/imports/${missing.id}/rows/`)).results;
+  assert.equal(missingRows[0].errors[0].field,'position');
   const fresh=await upload([valid]);
   assert.equal(okay(fresh,202).status,'READY');
   okay(await hr.send(`/workbooks/imports/${fresh.data.id}/commit/`,{method:'POST',body:{},tag:fresh.tag}));
   assert.equal(okay(await hr.send('/employees/000009/')).employee_key,'000009');
+  assert.equal(okay(await hr.send('/employees/000009/')).position,'Sales Specialist');
   assert.equal(okay(await upload([valid]),202).id,fresh.data.id);
+  const changed=await upload([[valid[0],'Обновлённое имя',...valid.slice(2,-1)]],legacyHeaders);
+  assert.equal(okay(changed,202).status,'READY');
+  okay(await hr.send(`/workbooks/imports/${changed.data.id}/commit/`,{method:'POST',body:{},tag:changed.tag}));
+  const current=okay(await hr.send('/employees/000009/'));
+  assert.equal(current.full_name,'Обновлённое имя');
+  assert.equal(current.position,'Sales Specialist');
+  const promotion=await upload([[valid[0],current.full_name,...valid.slice(2,-1),'Senior Sales Specialist']]);
+  assert.equal(okay(promotion,202).counts.update,1);
+  okay(await hr.send(`/workbooks/imports/${promotion.data.id}/commit/`,{method:'POST',body:{},tag:promotion.tag}));
+  assert.equal(okay(await hr.send('/employees/000009/')).position,'Senior Sales Specialist');
 });
 
 test('A future transfer takes effect on its date and an old team grant does not revive',async()=>{
@@ -236,6 +283,16 @@ test('A future transfer takes effect on its date and an old team grant does not 
   assert.equal((await lead.send('/auth/me/')).status,200);
   simulationDay='2026-11-25';
   assert.equal((await lead.send('/auth/me/')).status,401);
+  const afterTransfer=await hr.send('/employees/000422/');
+  const formerTitle=afterTransfer.data.position;
+  const newTitle='Regional Dealer Network Manager';
+  assert.equal(okay(await hr.send('/employees/000422/',{method:'PATCH',tag:afterTransfer.tag,body:{position:newTitle}})).position,newTitle);
+  const formerMonth=okay(await hr.send(`/tasks/?month=${taskMonth}&employee_key=000422`)).results;
+  assert.ok(formerMonth.length && formerMonth.every(row=>row.position===null));
+  const uploadTarget=okay(await hr.send(`/months/${taskMonth}/upload-targets/?q=000422`)).results[0];
+  assert.equal(uploadTarget.position,null);
+  const formerQuarter=okay(await hr.send('/reports/quarterly/?quarter=2026-Q3&q=000422')).results[0];
+  assert.equal(formerQuarter.position,formerTitle);
   simulationDay='2026-11-28';
   assert.equal((await lead.send('/auth/me/')).status,401);
   const admin=await agent().login('admin');
@@ -248,7 +305,7 @@ test('Measured Excel preview protects brand boundaries, then stores the same exa
   const admin=await agent().login('admin');
   const brands=okay(await admin.send('/org/brands/')).results;
   const named=Object.fromEntries(brands.map(brand=>[brand.code,brand.id]));
-  const employeeAdmin=okay(await admin.send('/users/')).results.find(user=>user.email==='hr@chery.example');
+  const employeeAdmin=okay(await admin.send('/users/')).results.find(user=>user.email==='hr@test.ru');
   const userPath=`/users/${employeeAdmin.id}/`;
   okay(await admin.send(userPath,{method:'PATCH',tag:(await admin.send(userPath)).tag,body:{brand_ids:[named.TENET,named.JELAND]}}));
   const hr=await agent().login();
@@ -263,7 +320,7 @@ test('Measured Excel preview protects brand boundaries, then stores the same exa
   assert.equal((await hr.send(`/months/${taskMonth}/readiness/?brand_id=${named.ESTEO}`)).status,404);
   const tenet=teams.find(team=>team.brand_id===named.TENET);
   const employee='000901';
-  okay(await hr.send('/employees/',{method:'POST',body:{employee_key:employee,full_name:'Проверка плановых значений',assignment:{team_id:tenet.id,category:'BUSINESS',effective_from:'2026-10-01'}}}),201);
+  okay(await hr.send('/employees/',{method:'POST',body:{employee_key:employee,full_name:'Проверка плановых значений',position:'Sales Specialist',assignment:{team_id:tenet.id,category:'BUSINESS',effective_from:'2026-10-01'}}}),201);
   const template=okay(await hr.send('/workbooks/templates/tasks/'));
   assert.equal(readXlsx(template,'Tasks').length,1);
   assert.ok(readXlsx(template,'Инструкция').length>8);

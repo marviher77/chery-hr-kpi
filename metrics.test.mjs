@@ -1,13 +1,21 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { KPI_SCALE, normalizeTaskValue, taskContribution, taskPerformance } from './public/task-math.js';
-import { kpiTone, weightTone } from './public/metrics.js';
+import { completionTone, contributionTone, kpiTone, weightTone } from './public/metrics.js';
 
 test('KPI and weight use exact boundaries shared by the interface and Excel',()=>{
   assert.deepEqual(['79.99','80.00','99.99','100.00','100.01',null].map(kpiTone),
     ['kpi-low','kpi-mid','kpi-mid','kpi-high','kpi-high','']);
   assert.deepEqual(['99.99','100','100.0000','100,00','100.01',null].map(weightTone),
     ['weight-alert','weight-full','weight-full','weight-full','weight-alert','']);
+});
+
+test('Task completion and contribution compare exact displayed percentages',()=>{
+  assert.deepEqual(['0.00','99.99','100,00','100.01','200.00',null].map(completionTone),
+    ['kpi-low','kpi-low','weight-full','kpi-high','kpi-high','']);
+  assert.deepEqual(['59.99','60','60.00','60.01','80.00',null].map(value=>contributionTone(value,'60.00')),
+    ['kpi-low','','','kpi-high','kpi-high','']);
+  assert.equal(contributionTone('60','59.99'),'kpi-high');
 });
 
 test('Plan/fact arithmetic preserves legacy percentages and distinguishes zero fact from unavailable plan',()=>{

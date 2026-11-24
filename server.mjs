@@ -10,6 +10,7 @@ import { periods } from './periods.mjs';
 import { domain } from './domain.mjs';
 import { reports } from './reports.mjs';
 import { workbooks } from './workbooks.mjs';
+import { auditEvents } from './audit.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const formats = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -38,7 +39,7 @@ function describeRoutes(routes) {
     if (route.method==='DELETE') operation.responses[204]={description:'Объект снят'};
     (paths[path] ??= {})[route.method.toLowerCase()]=operation;
   }
-  return {openapi:'3.0.3',info:{title:'Chery HR KPI',version:'0.3.1',description:'Маршруты локальной версии приложения.'},servers:[{url:'/api/v1'}],paths,components:{securitySchemes:{SessionCookie:{type:'apiKey',in:'cookie',name:'hrkpi_session'}},schemas:{Error:{type:'object',required:['code','message','request_id'],properties:{code:{type:'string'},message:{type:'string'},details:{},request_id:{type:'string',format:'uuid'}}},DecimalPercent:{type:'string',pattern:'^\\d+(?:\\.\\d{1,2})?$',example:'104.00'}}}};
+  return {openapi:'3.0.3',info:{title:'Chery HR KPI',version:'0.4.1',description:'Маршруты приложения.'},servers:[{url:'/api/v1'}],paths,components:{securitySchemes:{SessionCookie:{type:'apiKey',in:'cookie',name:'hrkpi_session'}},schemas:{Error:{type:'object',required:['code','message','request_id'],properties:{code:{type:'string'},message:{type:'string'},details:{},request_id:{type:'string',format:'uuid'}}},DecimalPercent:{type:'string',pattern:'^\\d+(?:\\.\\d{1,2})?$',example:'104.00'}}}};
 }
 
 function fail(status, code, message, details) {
@@ -51,15 +52,24 @@ export function createApp({ filename = ':memory:', demo = false, secure = false,
   const schema=readFileSync(resolve(root, 'schema.sql'), 'utf8');
   db.exec(schema);
   migrate(db,schema,{demo});
+  const statements = new Map();
+  function statement(sql) {
+    const existing = statements.get(sql);
+    if (existing) return existing;
+    const prepared = db.prepare(sql);
+    if (statements.size === 128) statements.delete(statements.keys().next().value);
+    statements.set(sql, prepared);
+    return prepared;
+  }
   const routes = [];
   let depth = 0;
   const dayFormat = new Intl.DateTimeFormat('sv-SE', { timeZone: process.env.HRKPI_TIMEZONE || 'Europe/Moscow', year: 'numeric', month: '2-digit', day: '2-digit' });
   const api = {
     db, fail, hash, same, secret, id: randomUUID, now,
     today: () => dayFormat.format(clock()),
-    all: (sql, ...values) => db.prepare(sql).all(...values),
-    get: (sql, ...values) => db.prepare(sql).get(...values),
-    run: (sql, ...values) => db.prepare(sql).run(...values),
+    all: (sql, ...values) => statement(sql).all(...values),
+    get: (sql, ...values) => statement(sql).get(...values),
+    run: (sql, ...values) => statement(sql).run(...values),
     scopeVersion: () => Number(api.get('SELECT value FROM settings WHERE key=?', 'scope_version').value),
     brandScopeVersion: brand => Number(api.get('SELECT value FROM settings WHERE key=?',`brand_scope:${brand}`)?.value ?? 1),
     bumpScope(brandIds=[]) {
@@ -90,7 +100,8 @@ export function createApp({ filename = ':memory:', demo = false, secure = false,
       authorize(route,ctx);
       const params = Object.fromEntries(route.names.map((name,index)=>[name,decodeURIComponent(path.match(route.pattern)[index+1])]));
       const result=route.handler({...ctx,params,body,match,query,method});
-      return result?.response ? result.data : result;
+      const data = response => response?.response ? response.data : response;
+      return result?.then ? result.then(data) : data(result);
     },
     etag,
     requireMatch(actual, match) {
@@ -116,7 +127,8 @@ export function createApp({ filename = ':memory:', demo = false, secure = false,
   };
   function authorize(route,ctx) {
     const {hr,admin,manage,audit}=route.options;
-    if (hr && !api.access.isStaff(ctx.user) || (admin || manage) && !api.access.isAdmin(ctx.user) || audit && !api.access.canAudit(ctx.user)) fail(403,'FORBIDDEN','Недостаточно прав для операции.');
+    if (api.access.isEmployee(ctx.user) && !route.options.public && !route.options.employee ||
+      hr && !api.access.isStaff(ctx.user) || (admin || manage) && !api.access.isAdmin(ctx.user) || audit && !api.access.canAudit(ctx.user)) fail(403,'FORBIDDEN','Недостаточно прав для операции.');
   }
   accounts(api, { demo, secure, allowDomains, origin });
   api.periods=periods(api);
@@ -124,20 +136,7 @@ export function createApp({ filename = ':memory:', demo = false, secure = false,
   reports(api);
   workbooks(api);
   api.route('GET', '/meta/', () => ({ demo, today: api.today() }), { public: true });
-  api.route('GET', '/audit-events/', ({ user,query }) => {
-    const conditions = [], parameters = [];
-    for (const [key, operator, column] of [['occurred_from','>=','occurred_at'], ['occurred_to','<=','occurred_at'], ...['actor_id','event_code','object_type','object_id','outcome'].map(key => [key,'=',key])]) {
-      if (query[key]) { conditions.push(`${column} ${operator} ?`); parameters.push(query[key]); }
-    }
-    if (query.ordering && !['occurred_at','-occurred_at'].includes(query.ordering)) fail(400, 'INVALID_ORDERING', 'Недопустимая сортировка.');
-    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-    const order = query.ordering === 'occurred_at' ? 'ASC' : 'DESC';
-    const allowed=api.access.assignedBrands(user);
-    const rows=api.all(`SELECT * FROM audit_events ${where} ORDER BY occurred_at ${order},id ${order}`, ...parameters)
-      .map(item=>({...item,brand_ids:JSON.parse(item.brand_ids)}))
-      .filter(item=>(allowed===null || item.brand_ids.length && item.brand_ids.every(brand=>allowed.includes(brand))) && (!query.brand_id || item.brand_ids.includes(query.brand_id)));
-    return api.page(rows.map(item => ({ ...item, delta: JSON.parse(item.delta) })), query);
-  }, { audit: true });
+  auditEvents(api);
   api.route('GET','/schema/', () => describeRoutes(routes), { manage:true });
   api.route('GET','/docs/', ctx => {
     const paths=Object.entries(describeRoutes(routes).paths);
