@@ -140,6 +140,8 @@ progress::-moz-progress-bar { border-radius: 100px; background: #32867b }
 .task-block thead th { position: static }
 .task-block-summary { background: #f0f4fb }
 .task-block-summary > td { padding-block: 12px; border-bottom: 1px solid var(--line); font-size: 15px }
+.task-summary-identity { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px }
+.task-block-summary .task-summary-org { overflow-wrap: anywhere }
 .task-block-summary .task-summary-count { text-align: right; white-space: nowrap }
 .task-block-summary .task-employee-heading { margin: 0 }
 .task-block .task-metric { font-weight: 750 }

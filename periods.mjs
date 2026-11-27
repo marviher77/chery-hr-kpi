@@ -27,9 +27,10 @@ export function periods(api) {
       states.set(brand_id,publication_id);
     }
     const ids=[...new Set(states.values())].filter(Boolean);
-    if (!ids.length) return [];
-    const sql=`SELECT publication_id,payload FROM month_results WHERE publication_id IN (${ids.map(()=>'?').join(',')})${employee?' AND employee_id=?':''}`;
-    return api.all(sql,...ids,...(employee?[employee]:[])).flatMap(item=>{
+    const employees=Array.isArray(employee)?employee:employee?[employee]:null;
+    if (!ids.length || employees?.length===0) return [];
+    const sql=`SELECT publication_id,payload FROM month_results WHERE publication_id IN (${ids.map(()=>'?').join(',')})${employees?` AND employee_id IN (${employees.map(()=>'?').join(',')})`:''}`;
+    return api.all(sql,...ids,...(employees??[])).flatMap(item=>{
       const row=JSON.parse(item.payload);
       return states.get(row.org?.brand_id)===item.publication_id ? [row] : [];
     }).sort((left,right)=>(right.attribution_date??'').localeCompare(left.attribution_date??'') || (right.publication_version??0)-(left.publication_version??0));

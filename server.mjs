@@ -45,7 +45,7 @@ function describeRoutes(routes) {
     if (route.method==='DELETE') operation.responses[204]={description:'Объект снят'};
     (paths[path] ??= {})[route.method.toLowerCase()]=operation;
   }
-  return {openapi:'3.0.3',info:{title:'Chery HR KPI',version:'0.5.2',description:'Маршруты приложения.'},servers:[{url:'/api/v1'}],paths,components:{securitySchemes:{SessionCookie:{type:'apiKey',in:'cookie',name:'hrkpi_session'}},schemas:{Error:{type:'object',required:['code','message','request_id'],properties:{code:{type:'string'},message:{type:'string'},details:{},request_id:{type:'string',format:'uuid'}}},DecimalPercent:{type:'string',pattern:'^\\d+(?:\\.\\d{1,2})?$',example:'104.00'}}}};
+  return {openapi:'3.0.3',info:{title:'Chery HR KPI',version:'0.5.5',description:'Маршруты приложения.'},servers:[{url:'/api/v1'}],paths,components:{securitySchemes:{SessionCookie:{type:'apiKey',in:'cookie',name:'hrkpi_session'}},schemas:{Error:{type:'object',required:['code','message','request_id'],properties:{code:{type:'string'},message:{type:'string'},details:{},request_id:{type:'string',format:'uuid'}}},DecimalPercent:{type:'string',pattern:'^\\d+(?:\\.\\d{1,2})?$',example:'104.00'}}}};
 }
 
 function fail(status, code, message, details) {

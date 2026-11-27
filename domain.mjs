@@ -352,10 +352,11 @@ export function domain(api) {
   }
 
   route('GET', '/employees/', ({ user, query }) => {
-    queryFields(query, ['q', 'brand_id', 'department_id', 'team_id', 'category', 'is_active', 'include_inactive', 'include_archived', 'quarter']);
+    queryFields(query, ['q', 'brand_id', 'department_id', 'team_id', 'category', 'is_active', 'include_inactive', 'include_archived', 'quarter', 'include_latest_task_month']);
     const active = boolean(query.is_active, 'is_active');
     const includeInactive = boolean(query.include_inactive, 'include_inactive');
     const includeArchived = boolean(query.include_archived,'include_archived');
+    const includeLatestTaskMonth = boolean(query.include_latest_task_month, 'include_latest_task_month');
     if ((includeInactive || includeArchived) && !api.access.isStaff(user)) fail(403, 'FORBIDDEN', 'Архив справочника доступен HR и администратору.');
     if (query.category && !['BUSINESS', 'SUPPORT'].includes(query.category)) invalid('category', 'Неизвестная категория.');
     const activityEmployees = query.quarter===undefined ? null : quarterActivityEmployees(user,query.quarter);
@@ -363,7 +364,10 @@ export function domain(api) {
       visible(user,row.org) && (api.access.isStaff(user) || row.is_active) && (!row.archived_at || includeArchived)
       && (active === undefined ? (includeInactive || row.is_active || row.archived_at && includeArchived) : row.is_active === active)
       && orgFilter(row, query) && (search(row.employee_key, query.q) || search(row.full_name, query.q) || search(row.position??'',query.q)));
-    return api.page(sorted(rows, query.ordering, ['full_name', 'employee_key'], 'employee_key'), query);
+    const page=api.page(sorted(rows, query.ordering, ['full_name', 'employee_key'], 'employee_key'), query);
+    if (!includeLatestTaskMonth || !page.results.length) return page;
+    const latestMonths=latestVisibleTaskMonths(user,page.results.map(row=>row.id));
+    return {...page,results:page.results.map(row=>({...row,latest_task_month:latestMonths.get(row.id)??null}))};
   });
 
   route('POST', '/employees/', ctx => tx(() => {
@@ -578,17 +582,18 @@ export function domain(api) {
     return api.access.isEmployee(user) ? api.access.ownsEmployee(user,employeeId) : visible(user,org);
   }
 
-  function currentTaskSnapshots(user,month) {
+  function currentTaskSnapshots(user,month,employeeIds=null) {
     const selfOnly=api.access.isEmployee(user);
-    const snapshots=api.periods.currentSnapshots(month,selfOnly?user.employee_id:null);
+    const snapshots=api.periods.currentSnapshots(month,selfOnly?user.employee_id:employeeIds);
     return selfOnly?snapshots.slice(0,1):snapshots;
   }
 
-  function visibleWorkingTaskEmployees(user,month,snapshots) {
+  function visibleWorkingTaskEmployees(user,month,snapshots,employeeIds=null) {
     const selfOnly=api.access.isEmployee(user);
     const locked=new Set(snapshots.map(row=>row.employee_id));
+    const ids=selfOnly?[user.employee_id]:employeeIds;
     const candidates=all(`SELECT DISTINCT e.* FROM employees e JOIN tasks t ON t.employee_id = e.id
-      WHERE t.month = ? AND t.archived_at IS NULL${selfOnly?' AND e.id=?':''}`, month, ...(selfOnly?[user.employee_id]:[]));
+      WHERE t.month = ? AND t.archived_at IS NULL${ids?` AND e.id IN (${ids.map(()=>'?').join(',')})`:''}`, month, ...(ids??[]));
     const states=new Map(api.periods.monthStates(month).map(state=>[state.brand_id,state.status]));
     const employees=[];
     for (const record of candidates) {
@@ -602,6 +607,33 @@ export function domain(api) {
       employees.push({record,attributed,current,org,category:(current??reportingAssignment).category});
     }
     return employees;
+  }
+
+  function latestVisibleTaskMonths(user,employeeIds) {
+    const placeholders=employeeIds.map(()=>'?').join(',');
+    // A publication can contain tasks that no longer have working records.
+    const candidates=all(`WITH current_releases AS (
+      SELECT month,current_publication_id FROM month_brand_states WHERE status='LOCKED'
+      UNION
+      SELECT month,current_publication_id FROM months WHERE status='LOCKED'
+    )
+    SELECT employee_id,month FROM tasks WHERE archived_at IS NULL AND employee_id IN (${placeholders})
+    UNION
+    SELECT r.employee_id,p.month FROM current_releases p JOIN month_results r ON r.publication_id=p.current_publication_id
+    WHERE r.employee_id IN (${placeholders})
+    ORDER BY month DESC`,...employeeIds,...employeeIds);
+    const latest=new Map();
+    for (const [month,entries] of Map.groupBy(candidates,row=>row.month)) {
+      const pending=entries.map(row=>row.employee_id).filter(employeeId=>!latest.has(employeeId));
+      if (!pending.length) continue;
+      const snapshots=currentTaskSnapshots(user,month,pending);
+      for (const snapshot of snapshots) {
+        if (snapshot.tasks?.length && taskVisible(user,snapshot.org,snapshot.employee_id)) latest.set(snapshot.employee_id,month);
+      }
+      for (const {record} of visibleWorkingTaskEmployees(user,month,snapshots,pending)) latest.set(record.id,month);
+      if (latest.size===employeeIds.length) break;
+    }
+    return latest;
   }
 
   function quarterActivityEmployees(user,quarter) {

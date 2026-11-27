@@ -142,6 +142,51 @@ test('The employee roster includes visible tasks and goals by quarter before pag
   assert.equal(roster({quarter},hr).count,0);
 });
 
+test('The employee roster finds the newest visible monthly task and includes employees without tasks', t=>{
+  const {api,invoke,lock,addGoal,brand,otherBrand}=fixture(t);
+  const roster=(query={},actor)=>invoke('GET','/employees/',{query:{include_latest_task_month:true,ordering:'employee_key',...query},actor}).data;
+  const createEmployee=(employee_key,team_id)=>invoke('POST','/employees/',{body:{
+    employee_key,full_name:`Employee ${employee_key}`,position:'Quality specialist',
+    assignment:{team_id,category:'BUSINESS',effective_from:'2026-07-01'},
+  }}).data;
+  const team=employee(roster(),'000421').team_id;
+  lock('2026-09');
+  createEmployee('000425',team);
+  createEmployee('000426',team);
+  addGoal('000426');
+
+  api.run(`UPDATE tasks SET archived_at=? WHERE month='2026-09' AND employee_id=(SELECT id FROM employees WHERE employee_key='000422')`,api.now());
+  invoke('POST','/months/',{body:{month:'2027-01'}});
+  const resource=taskPath('2027-01','000424');
+  const {data:future}=invoke('POST',resource,{match:invoke('GET',resource).tag,body:{title:'Newer task',weight_pct:'100.00'}});
+  const people=roster();
+  assert.equal(people.count,6);
+  assert.deepEqual(people.results.map(row=>[row.employee_key,row.latest_task_month]),[
+    ['000421','2026-09'],['000422','2026-09'],['000423','2026-09'],
+    ['000424','2027-01'],['000425',null],['000426',null],
+  ]);
+  assert.equal(roster({page:2,page_size:3}).results[0].latest_task_month,'2027-01');
+  assert.ok(!Object.hasOwn(invoke('GET','/employees/').data.results[0],'latest_task_month'));
+  invoke('DELETE',resource+future.task_key+'/',{match:invoke('GET',resource+future.task_key+'/').tag});
+  assert.equal(employee(roster(),'000424').latest_task_month,'2026-09');
+
+  const department=invoke('POST','/org/departments/',{body:{brand_id:otherBrand.id,code:'SCOPED',name:'New department'}}).data;
+  const newTeam=invoke('POST','/org/teams/',{body:{department_id:department.id,code:'SCOPED',name:'New team'}}).data;
+  const transfer='/employees/000421/';
+  invoke('POST',transfer+'assignments/',{match:invoke('GET',transfer).tag,body:{
+    team_id:newTeam.id,category:'BUSINESS',effective_from:'2026-10-01',reason:'Transfer',
+  }});
+  const userFor=(email,brand_id)=>{
+    const {id}=invoke('POST','/users/',{body:{email,role:'HR',brand_ids:[brand_id]}}).data;
+    return api.get('SELECT * FROM users WHERE id=?',id);
+  };
+  const newBrandHR=userFor('newbrand.hr@chery.example',otherBrand.id);
+  assert.deepEqual(roster({},newBrandHR).results.map(row=>[row.employee_key,row.latest_task_month]),[['000421',null]]);
+  const previousBrandHR=userFor('previousbrand.hr@chery.example',brand.id);
+  assert.equal(employee(roster({},previousBrandHR),'000421'),undefined);
+  assert.equal(employee(roster(),'000421').latest_task_month,'2026-09');
+});
+
 test('Monthly tasks and quarterly goals use identical typed calculations and retain imported results on unit edits', t=>{
   const {api,invoke,brand}=fixture(t);
   const month='2026-10', quarter='2026-Q4', key='000421';

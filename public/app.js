@@ -6,7 +6,7 @@ import { calendarQuarter, parseTaskRoute, quarterMonths, tasksRoute } from './ca
 const app = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
 const toast = document.querySelector('#toast');
-const state = { user:null, meta:{}, csrf:null, view:'summary', page:1, rowPage:1, month:'', quarter:'', employeeQuarter:'', taskQuarter:'', taskQuarterView:'goals', taskEmployee:'', taskEmployeeId:'', kind:'month', org:{}, filter:{}, order:'', version:'', historyBrand:'', archivedBrands:[], periodBrand:'', periodKind:'month', approval:new Map(), orgMode:'list', orgExpanded:new Map() };
+const state = { user:null, meta:{}, csrf:null, view:'summary', page:1, rowPage:1, month:'', quarter:'', summaryQuarter:'', taskQuarter:'', taskQuarterView:'goals', taskEmployee:'', taskEmployeeId:'', kind:'month', org:{}, filter:{}, order:'', version:'', historyBrand:'', archivedBrands:[], periodBrand:'', periodKind:'month', approval:new Map(), orgMode:'list', orgExpanded:new Map() };
 const h = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const enc = encodeURIComponent;
 const numberFormats = new Map();
@@ -150,15 +150,14 @@ function orgCell(row){
  const parts=[org(row,'department_name')||org(row,'department_code'),org(row,'team_name')||org(row,'team_code')].filter(Boolean);
  return '<strong>'+h(brand||'—')+'</strong>'+(parts.length?'<small class="cell-sub">'+h(parts.join(' / '))+'</small>':'');
 }
-function person(row,action='employee'){
+function person(row,action='employee',actionValue){
  const key=row.employee_key ?? row.key;
  const name=row.full_name || key || t("Сотрудник");
  const initials=String(name).trim().split(/\s+/).slice(0,2).map(i=>i[0]).join('');
  const tone=Array.from(String(key)).reduce((sum,char)=>sum+char.charCodeAt(0),0)%4;
- const value=action==='employee-quarter-tasks'?JSON.stringify([key,row.id??row.employee_id??'']):key;
  const description=[key,row.position].filter(Boolean).join(' · ');
  const content='<span class="person-avatar a'+tone+'" aria-hidden="true">'+h(initials)+'</span><span>'+h(name)+'<small class="cell-sub">'+h(description)+'</small></span>';
- return action?'<button class="person-button" type="button" data-action="'+h(action)+'" data-value="'+h(value)+'">'+content+'</button>':'<span class="person-button">'+content+'</span>';
+ return action?'<button class="person-button" type="button" data-action="'+h(action)+'" data-value="'+h(actionValue??key)+'">'+content+'</button>':'<span class="person-button">'+content+'</span>';
 }
 async function api(path,{method='GET',body,query={},etag,idempotency}={}){
  const url=new URL('/api/v1/'+path,location.origin);
@@ -244,6 +243,7 @@ async function success(message,reload=false){
 const completion = value => value == null || value === '' ? t("Не внесено") : percent(value);
 const idempotency = () => typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
 const current = row => typeof row==='string'?row:row?.month ?? row?.quarter ?? row?.period ?? row?.id;
+const newestPeriodFirst = (a,b) => String(current(b)).localeCompare(String(current(a)));
 const currentMonth = () => state.months?.find(row=>current(row)===state.month);
 function storedSummaryQuarter(){
  const id=state.user?.id;
@@ -278,8 +278,7 @@ async function context(){
    all('months/'),all('quarters/'),...['brands','departments','teams'].map(kind=>all('org/'+kind+'/',staff()?{include_archived:true}:{}))
   ]);
  }
- const sort=(a,b)=>String(current(b)).localeCompare(String(current(a)));
- state.months.sort(sort);state.quarters.sort(sort);
+ state.months.sort(newestPeriodFirst);state.quarters.sort(newestPeriodFirst);
  if(!state.months.some(row=>current(row)===state.month)){
   const today=state.meta.today?.slice(0,7);
   state.month=current(state.months.find(row=>current(row)===today)||state.months.find(row=>row.status==='OPEN')||state.months[0])||'';
@@ -487,7 +486,8 @@ async function render(){
 }
 async function navigate(){
  if(!state.user)return;
- const [key,params]=location.hash.slice(1).split('?');
+ const hash=location.hash;
+ const [key,params]=hash.slice(1).split('?');
  const allow=Object.hasOwn(pages,key)&&(key!=='periods'||periodAccess())&&(!['org','users'].includes(key)||staff())&&(key!=='audit'||audits())&&(key!=='backups'||admin());
  const next=employee()?'tasks':allow?key:'summary';
  if(next!==state.view) {state.view=next;state.page=1;state.filter={};state.order='';state.version='';}
@@ -497,8 +497,17 @@ async function navigate(){
   const quarterView=employee()?'goals':route.quarterView;
   const employeeKey=employee()?'':route.employeeKey;
   const employeeId=employee()?'':route.employeeId;
-  if(Boolean(quarter)!==Boolean(state.taskQuarter)||quarterView!==state.taskQuarterView){state.filter={};state.order='';}
-  if(quarter!==state.taskQuarter||quarterView!==state.taskQuarterView||employeeKey!==state.taskEmployee||employeeId!==state.taskEmployeeId)state.page=1;
+  if(route.month&&!taskPeriodRecord(route.month)){
+   const months=await all('months/').catch(()=>null);
+   if(location.hash!==hash||!state.user)return;
+   if(months)state.months=months.sort(newestPeriodFirst);
+  }
+  const month=route.month&&taskPeriodRecord(route.month)?route.month:state.month;
+  const employeeChanged=employeeKey!==state.taskEmployee||employeeId!==state.taskEmployeeId;
+  const modeChanged=Boolean(quarter)!==Boolean(state.taskQuarter)||quarterView!==state.taskQuarterView;
+  if(modeChanged||employeeChanged){state.filter={};state.order='';}
+  if(quarter!==state.taskQuarter||modeChanged||employeeChanged||month!==state.month)state.page=1;
+  state.month=month;
   state.taskQuarter=quarter;state.taskQuarterView=quarterView;state.taskEmployee=employeeKey;state.taskEmployeeId=employeeId;
  }
  await render();
@@ -522,20 +531,19 @@ async function boot(){
 }
 app.addEventListener('change', async event=>{
  const input=event.target;
- if(input.matches('[data-employee-period]')){
-  const [year,part]=directoryQuarter().split('-Q');
-  state.employeeQuarter=input.name==='year'?`${input.value}-Q${part}`:`${year}-Q${input.value}`;
-  state.page=1;
-  await render();
- } else if(input.matches('[data-task-quarter]')){
+ if(input.matches('[data-task-quarter]')){
   await go(tasksRoute({quarter:input.value,quarterView:state.taskQuarterView,employeeKey:state.taskEmployee,employeeId:state.taskEmployeeId}));
  } else if(input.matches('[data-period-brand]')){
   state.periodBrand=input.value;
   state.filter={};state.page=1;await render();
  } else if(input.matches('[data-period]')){
+  if(state.view==='tasks'&&input.dataset.period==='month'){
+   await go(tasksRoute({month:input.value,employeeKey:state.taskEmployee,employeeId:state.taskEmployeeId}));
+   return;
+  }
   state[input.dataset.period]=input.value;
   if(input.dataset.period==='quarter' && state.view==='summary') {
-   state.employeeQuarter=input.value;
+   state.summaryQuarter=input.value;
    rememberSummaryQuarter(input.value);
   }
   state.version='';state.page=1;await render();
@@ -618,9 +626,10 @@ document.addEventListener('click',async event=>{
    case 'employee-archive':{const [key,archive]=JSON.parse(value);await employeeArchive(key,archive);break;}
    case 'employee-delete':await employeeDelete(value);break;
    case 'assignment-cancel':{const [key,id]=JSON.parse(value);await cancelAssignment(key,id);break;}
-   case 'employee-quarter-tasks':{const [employeeKey,employeeId]=JSON.parse(value);dialog.close();await go(tasksRoute({quarter:directoryQuarter(),employeeKey,employeeId}));break;}
-   case 'employee-tasks':dialog.close();await go(tasksRoute({quarter:state.view==='tasks'?state.taskQuarter:'',quarterView:'months',employeeKey:value,employeeId:state.taskEmployee===value?state.taskEmployeeId:''}));break;
-   case 'unfilter-tasks':await go(tasksRoute({quarter:state.taskQuarter,quarterView:state.taskQuarterView}));break;
+   case 'employee-month-tasks':await go(value);break;
+   case 'employee-quarter-tasks':{const [employeeKey,employeeId]=JSON.parse(value);dialog.close();await go(tasksRoute({quarter:employeeCardQuarter(),employeeKey,employeeId}));break;}
+   case 'employee-tasks':dialog.close();await go(tasksRoute({month:state.month,quarter:state.view==='tasks'?state.taskQuarter:'',quarterView:'months',employeeKey:value,employeeId:state.taskEmployee===value?state.taskEmployeeId:''}));break;
+   case 'unfilter-tasks':await go(tasksRoute({month:state.month,quarter:state.taskQuarter,quarterView:state.taskQuarterView}));break;
    case 'tasks-period-mode':await switchTaskMode(value);break;
    case 'open-quarter-goals':
    case 'open-quarter-months':{
@@ -691,29 +700,26 @@ boot().catch(error=>{
 });
 
 function resetLogin(){
- state.user=null;state.csrf=null;state.authMode='login';state.workbook=null;state.taskEmployee='';state.taskEmployeeId='';state.taskQuarter='';state.taskQuarterView='goals';state.employeeQuarter='';state.quarter='';
+ state.user=null;state.csrf=null;state.authMode='login';state.workbook=null;state.taskEmployee='';state.taskEmployeeId='';state.taskQuarter='';state.taskQuarterView='goals';state.summaryQuarter='';state.quarter='';
  state.filter={};state.order='';state.version='';state.historyBrand='';state.archivedBrands=[];state.periodBrand='';state.periodKind='month';state.page=1;state.approval.clear();
  state.orgMode='list';state.orgExpanded.clear();dialog.close();authView();
 }
 
-const directoryQuarter=()=>state.employeeQuarter||storedSummaryQuarter()||calendarQuarter(state.meta.today)||state.quarter;
-function employeePeriods(){
- const [year,part]=directoryQuarter().split('-Q');
- const years=[...new Set([year,calendarQuarter(state.meta.today).slice(0,4),...(state.quarters||[]).map(row=>current(row).slice(0,4))].filter(Boolean))].sort().reverse();
- return '<div class="period-row"><div class="period-controls">'+
-  select('year',t("Год"),years.map(value=>[value,value]),year,'','data-employee-period')+
-  select('quarter',t("Квартал"),['1','2','3','4'].map(value=>[value,quarterName(`${year}-Q${value}`)]),part,'','data-employee-period')+'</div></div>';
-}
+const employeeCardQuarter=()=>state.summaryQuarter||storedSummaryQuarter()||calendarQuarter(state.meta.today)||state.quarter;
 async function employeesView(){
- const {data}=await api('employees/',{query:query({quarter:directoryQuarter(),include_inactive:staff()?'true':''})});
- const items=rows(data).map(row=>tr(person(row,'employee-quarter-tasks'),orgCell(row),pill(row.category),pill(row.is_active?'ACTIVE':'INACTIVE',row.archived_at?t("В архиве"):row.is_active?t("Работает"):t("Назначение завершено")),
-  row.assignment?.effective_from?date(row.assignment.effective_from):'—',button(t("Карточка"),'employee',row.employee_key,'compact','more')));
- const list=items.length?table([[t("Сотрудник"),'full_name'],t("Подразделение"),t("Категория"),t("Статус"),t("Начало назначения"),t("Действия")],items,pagination(data)):
-  empty(t("Сотрудники с задачами за выбранный квартал не найдены."),true)+pagination(data);
- return title(t("Сотрудники"),t("Кадровый справочник и задачи за выбранный квартал"),hasBrands()?button(t("Добавить сотрудника"),'employee-new','','primary','add'):'')+employeePeriods()+
- panel(t("Кадровый список"),list,'','',true,
-  filters({placeholder:t("Сотрудник, должность или табельный номер"),extra:staff()?select('is_active',t("Занятость"),[['true',t("Работают")],['false',t("Назначения завершены")]],state.filter.is_active,t("Любая занятость"),'data-filter')+
-   select('include_archived',t("Архив"),[['true',t("Включая архив")]],state.filter.include_archived,t("Без архивных"),'data-filter'):''}));
+ const {data}=await api('employees/',{query:{page:state.page,page_size:20,ordering:state.order,include_latest_task_month:true,
+  ...(staff()?{include_inactive:true,include_archived:true}:{})}});
+ const items=rows(data).map(row=>{
+  const month=row.latest_task_month;
+  const name=month?person(row,'employee-month-tasks',tasksRoute({month,employeeKey:row.employee_key,employeeId:row.id})):person(row);
+  return tr(name,orgCell(row),pill(row.category),pill(row.is_active?'ACTIVE':'INACTIVE',row.archived_at?t("В архиве"):row.is_active?t("Работает"):t("Назначение завершено")),
+   row.assignment?.effective_from?date(row.assignment.effective_from):'—',month?h(monthName(month)):pill('NO_TASKS'),
+   button(t("Карточка"),'employee',row.employee_key,'compact','more'));
+ });
+ const list=table([[t("Сотрудник"),'full_name'],t("Подразделение"),t("Категория"),t("Статус"),t("Начало назначения"),
+  t("Последний месяц с задачами"),t("Действия")],items,pagination(data,false,t("Сотрудников")));
+ return title(t("Сотрудники"),'',hasBrands()?button(t("Добавить сотрудника"),'employee-new','','primary','add'):'')+
+  panel(t("Кадровый список"),list,'','',true);
 }
 const employeePath=key=>'employees/'+enc(key)+'/';
 const monthPath=(month=state.month)=> 'months/'+enc(month)+'/';
@@ -742,7 +748,7 @@ async function employeeCard(key){
   (recordDeletion()?button(t("Удалить карточку"),'employee-delete',key,'danger'):''):'';
  show(row.full_name,'<div class="form">'+detail([[t("Табельный номер"),row.employee_key],[t("Должность"),row.position],[t("Бренд"),org(row,'brand_name')],[t("Департамент"),org(row,'department_name')],[t("Отдел"),org(row,'team_name')],[t("Категория"),label(row.category)],[t("Занятость"),row.archived_at?t("В архиве"):row.is_active?t("Работает"):t("Назначение завершено")]])+
   historyTable+reportBlock+'<div class="buttons">'+button(t("Квартальные цели"),'employee-quarter-tasks',JSON.stringify([key,row.id]),'primary','tasks')+
-   button(t("Помесячные задачи квартала"),'open-quarter-months',JSON.stringify([directoryQuarter(),key,row.id]),'','tasks')+management+'</div></div>',Boolean(history?.length));
+   button(t("Помесячные задачи квартала"),'open-quarter-months',JSON.stringify([employeeCardQuarter(),key,row.id]),'','tasks')+management+'</div></div>',Boolean(history?.length));
 }
 function availableDepartments(brand=''){
  const brandIDs=new Set((state.org.brands||[]).filter(live).map(row=>row.id));
@@ -857,11 +863,8 @@ function taskPeriodSelection(){
 async function switchTaskMode(mode){
  if(mode===taskMode())return;
  const quarter=mode==='month'?'':state.taskQuarter||calendarQuarter(state.month)||state.quarter||calendarQuarter(state.meta.today);
- if(mode==='month'&&calendarQuarter(state.month)!==state.taskQuarter){
-  const months=taskPeriods();
-  state.month=months[months.length-1]||state.month;
- }
- await go(tasksRoute({quarter,quarterView:mode,employeeKey:state.taskEmployee,employeeId:state.taskEmployeeId}));
+ const month=mode==='month'&&calendarQuarter(state.month)!==state.taskQuarter?taskPeriods().at(-1)||state.month:state.month;
+ await go(tasksRoute({month,quarter,quarterView:mode,employeeKey:state.taskEmployee,employeeId:state.taskEmployeeId}));
 }
 async function chooseTaskMonth(action,{includeClosed=false}={}){
  if(!state.taskQuarter)return action(state.month);
@@ -898,8 +901,9 @@ function taskHeading(group,totals,quarter){
  const weights=totalWeight==null?'':'<span class="visually-hidden">'+h(weightLabel)+' </span>'+weightValue(totalWeight,quarter?300:100);
  const sum=kpiValue(sumPercentages(group.items.map(row=>row.contribution_pct)));
  const count='<span class="cell-sub">'+h(t("Задач"))+' · '+number(group.items.length)+'</span>';
- return '<tr class="task-block-summary"><td colspan="'+(quarter?3:2)+'"><h3 class="task-employee-heading">'+person(group,employee()?null:'employee-tasks')+
-  '</h3></td><td>'+weights+'</td>'+
+ const name='<h3 class="task-employee-heading">'+person(group,employee()?null:'employee-tasks')+'</h3>';
+ const identity=quarter?name:'<div class="task-summary-identity">'+name+'<div class="task-summary-org">'+orgCell(group.items[0])+'</div></div>';
+ return '<tr class="task-block-summary"><td'+(quarter?' colspan="3"':'')+'>'+identity+'</td><td>'+weights+'</td>'+
   '<td class="task-summary-contribution"><span class="visually-hidden">'+h(t("Сумма вкладов по показанным задачам"))+' </span>'+sum+'</td>'+
   '<td colspan="2"></td><td class="task-summary-kpi">'+result+'</td><td class="task-summary-count">'+count+'</td></tr>';
 }
@@ -951,20 +955,21 @@ async function tasksView(){
  const manageActions=employeeMonths.some(editable)?button(t("Распределить веса"),'task-weights',scopedEmployee,'','edit'):'';
  const info=scopedEmployee?panel(selectedEmployee?.full_name||scopedEmployee,taskOverview(employeeMonths,quarter),
   manageActions+button(t("Все сотрудники"),'unfilter-tasks'),selectedEmployee?.position||''):'';
+ const headers=[...(quarter?[t("Месяц")]:[]),[t("Задача"),'title'],...(quarter?[t("Подразделение")]:[]),
+  [t("Вес"),'weight_pct'],t("Вклад, п. п."),t("План"),t("Факт"),t("Выполнение"),''];
  const body=groups.slice((state.page-1)*20,state.page*20).map(group=>{
   const taskRows=group.items.map(row=>{
    const canEdit=editable(row);
    const edit=button(canEdit?t("Редактировать"):t("Открыть"),'task-edit',JSON.stringify([row.employee_key,row.task_key,row.month]),'compact',canEdit?'edit':'more');
    return tr(...(quarter?[h(monthName(row.month))]:[]),'<strong>'+h(row.title)+'</strong>'+(row.description?'<small class="cell-sub">'+h(row.description)+'</small>':''),
-    orgCell(row),taskMetric(percent(row.weight_pct)),taskMetric(percent(row.contribution_pct),contributionTone(row.contribution_pct,row.weight_pct)),
+    ...(quarter?[orgCell(row)]:[]),taskMetric(percent(row.weight_pct)),taskMetric(percent(row.contribution_pct),contributionTone(row.contribution_pct,row.weight_pct)),
     h(taskQuantity(row,'target')),h(taskQuantity(row,'fact')),
     row.completion_pct==null?pill('INCOMPLETE',t("Не рассчитано")):taskMetric(percent(row.completion_pct),completionTone(row.completion_pct)),
     edit);
   });
   const totals=quarter?quarterTotals.get(group.items[0].employee_id):scopedEmployee?employeeMonths[0]:group.totals;
   const leadingRow=taskHeading(group,totals,quarter);
-  return '<article class="task-block">'+
-   table([...(quarter?[t("Месяц")]:[]),[t("Задача"),'title'],t("Подразделение"),[t("Вес"),'weight_pct'],t("Вклад, п. п."),t("План"),t("Факт"),t("Выполнение"),''],taskRows,'',false,leadingRow)+'</article>';
+  return '<article class="task-block">'+table(headers,taskRows,'',false,leadingRow)+'</article>';
  }).join('');
  return top+(closed?notice(t("Период закрыт. Задачи опубликованной версии доступны для чтения."),true):'')+info+
   panel(t("Список задач"),body?'<div class="task-blocks">'+body+'</div>'+pagination({count:groups.length},false,t("Сотрудников")):empty(t("Задачи за выбранный период не найдены."),true),'','',true,
