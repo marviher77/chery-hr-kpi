@@ -9,8 +9,11 @@ import { migrate } from './migrations.mjs';
 import { periods } from './periods.mjs';
 import { domain } from './domain.mjs';
 import { reports } from './reports.mjs';
+import { quarterGoals } from './quarter-goals.mjs';
 import { workbooks } from './workbooks.mjs';
 import { auditEvents } from './audit.mjs';
+import { backups } from './backups.mjs';
+import { deletions } from './deletion.mjs';
 
 const root = fileURLToPath(new URL('.', import.meta.url));
 const formats = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.png': 'image/png', '.ico': 'image/x-icon' };
@@ -32,14 +35,17 @@ function describeRoutes(routes) {
       responses:{200:{description:'Успешный запрос'},400:issue,401:issue,403:issue,404:issue,409:issue,412:issue,428:issue}
     };
     if (route.method!=='GET') operation.parameters.push({name:'X-CSRFToken',in:'header',required:true,schema:{type:'string'}});
-    if (['PATCH','DELETE'].includes(route.method) || /\/(lock|reopen|commit|assignments|end-assignment)\/$/.test(path) && route.method==='POST') operation.parameters.push({name:'If-Match',in:'header',required:true,schema:{type:'string'}});
+    if (['PATCH','DELETE'].includes(route.method) || /\/(lock|reopen|commit|assignments|end-assignment|goals)\/$/.test(path) && route.method==='POST') operation.parameters.push({name:'If-Match',in:'header',required:true,schema:{type:'string'}});
     if (['/workbooks/imports/','/workbooks/exports/'].includes(path)) operation.parameters.push({name:'Idempotency-Key',in:'header',required:true,schema:{type:'string',maxLength:80}});
-    if (['POST','PATCH'].includes(route.method)) operation.requestBody={content:route.options.multipart ? {'multipart/form-data':{schema:{type:'object',required:['kind','schema_version','file'],properties:{kind:{type:'string',enum:['employees','tasks']},schema_version:{type:'string',enum:['1.0','1.1']},file:{type:'string',format:'binary'}}}}} : {'application/json':{schema:{type:'object',additionalProperties:true}}}};
+    if (['POST','PATCH'].includes(route.method)) operation.requestBody={content:route.options.multipart ? {'multipart/form-data':{schema:{type:'object',required:['kind','schema_version','file'],properties:{kind:{type:'string',enum:['employees','tasks']},schema_version:{type:'string',enum:['1.0','1.1','1.2']},file:{type:'string',format:'binary'}}}}} : {'application/json':{schema:{type:'object',additionalProperties:true}}}};
+    if (route.method==='DELETE'&&route.path.startsWith('/deletions/')) operation.requestBody={required:true,content:{'application/json':{
+      schema:{type:'object',additionalProperties:false,required:['reason'],properties:{reason:{type:'string',minLength:1,maxLength:500}}}
+    }}};
     if (route.method==='POST') Object.assign(operation.responses,{201:{description:'Объект создан'},202:{description:'Задание принято'},204:{description:'Успешное действие без тела'}});
     if (route.method==='DELETE') operation.responses[204]={description:'Объект снят'};
     (paths[path] ??= {})[route.method.toLowerCase()]=operation;
   }
-  return {openapi:'3.0.3',info:{title:'Chery HR KPI',version:'0.4.1',description:'Маршруты приложения.'},servers:[{url:'/api/v1'}],paths,components:{securitySchemes:{SessionCookie:{type:'apiKey',in:'cookie',name:'hrkpi_session'}},schemas:{Error:{type:'object',required:['code','message','request_id'],properties:{code:{type:'string'},message:{type:'string'},details:{},request_id:{type:'string',format:'uuid'}}},DecimalPercent:{type:'string',pattern:'^\\d+(?:\\.\\d{1,2})?$',example:'104.00'}}}};
+  return {openapi:'3.0.3',info:{title:'Chery HR KPI',version:'0.5.2',description:'Маршруты приложения.'},servers:[{url:'/api/v1'}],paths,components:{securitySchemes:{SessionCookie:{type:'apiKey',in:'cookie',name:'hrkpi_session'}},schemas:{Error:{type:'object',required:['code','message','request_id'],properties:{code:{type:'string'},message:{type:'string'},details:{},request_id:{type:'string',format:'uuid'}}},DecimalPercent:{type:'string',pattern:'^\\d+(?:\\.\\d{1,2})?$',example:'104.00'}}}};
 }
 
 function fail(status, code, message, details) {
@@ -131,12 +137,15 @@ export function createApp({ filename = ':memory:', demo = false, secure = false,
       hr && !api.access.isStaff(ctx.user) || (admin || manage) && !api.access.isAdmin(ctx.user) || audit && !api.access.canAudit(ctx.user)) fail(403,'FORBIDDEN','Недостаточно прав для операции.');
   }
   accounts(api, { demo, secure, allowDomains, origin });
+  api.backups=backups(api,filename);
   api.periods=periods(api);
   domain(api);
+  quarterGoals(api);
   reports(api);
   workbooks(api);
   api.route('GET', '/meta/', () => ({ demo, today: api.today() }), { public: true });
   auditEvents(api);
+  deletions(api);
   api.route('GET','/schema/', () => describeRoutes(routes), { manage:true });
   api.route('GET','/docs/', ctx => {
     const paths=Object.entries(describeRoutes(routes).paths);
@@ -217,7 +226,7 @@ export function createApp({ filename = ':memory:', demo = false, secure = false,
       if (!response.headersSent) send({ code:error.status ? error.code : 'INTERNAL_ERROR', message:error.status ? error.message : 'Не удалось выполнить операцию.', details:error.details ?? [], request_id:requestId }, error.status || 500, error.headers);
     }
   });
-  return { server, api, close: () => { server.close(); db.close(); } };
+  return { server, api, close: () => { server.close(); db.close(); api.backups.close(); } };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

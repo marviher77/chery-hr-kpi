@@ -10,12 +10,13 @@ export function quarterMonths(value) {
   return [first,first+1,first+2].map(month=>`${match[1]}-${String(month).padStart(2,'0')}`);
 }
 
-export function tasksRoute({quarter='', employeeKey='', employeeId=''}={}) {
+export function tasksRoute({quarter='', quarterView='goals', employeeKey='', employeeId=''}={}) {
   const params=new URLSearchParams();
   if (quarterMonths(quarter).length) {
     const [year,part]=quarter.split('-Q');
     params.set('year',year);
     params.set('quarter',part);
+    if (quarterView==='months') params.set('view','months');
   }
   if (employeeKey) params.set('employee_key',employeeKey);
   if (employeeId) params.set('employee_id',employeeId);
@@ -25,5 +26,7 @@ export function tasksRoute({quarter='', employeeKey='', employeeId=''}={}) {
 export function parseTaskRoute(query) {
   const params=new URLSearchParams(query);
   const period=`${params.get('year')}-Q${params.get('quarter')}`;
-  return {quarter:quarterMonths(period).length?period:'',employeeKey:params.get('employee_key')||'',employeeId:params.get('employee_id')||''};
+  const quarter=quarterMonths(period).length?period:'';
+  return {quarter,quarterView:quarter&&params.get('view')==='months'?'months':'goals',
+    employeeKey:params.get('employee_key')||'',employeeId:params.get('employee_id')||''};
 }

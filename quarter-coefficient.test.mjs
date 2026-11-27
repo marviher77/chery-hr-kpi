@@ -42,6 +42,9 @@ function fixture(t) {
       const path=taskPath(months[index],key);
       call('POST',path,{match:call('GET',path).etag,body:{title:'Результат',weight_pct:'100.00',completion_pct:value}});
     }
+    const goals='/quarters/'+quarter+'/employees/'+key+'/goals/';
+    call('POST',goals,{match:call('GET',goals).etag,body:{title:'Quarter objective',weight_pct:'100.00',value_target:100,
+      value_fact:facts.includes(null)?null:facts[start]}});
     return added;
   }
 

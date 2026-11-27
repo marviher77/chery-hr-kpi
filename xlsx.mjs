@@ -82,6 +82,7 @@ const gridStyles={title:13,date:14,header:15,text:16,integer:17,percent:18,boldP
 function sheetXml({ headers, rows, numeric = [], widths = [], text = [], measures = [], integers = [], boldNumbers = [], colors={}, wrap=false,
   heading='', columnGroups=[], freezeColumns=0 }) {
   const registered = new Set(numeric);
+  const signed = new Set(measures);
   const styles=headers.map((header,i)=>measures.includes(i)?numberStyles.measure:integers.includes(i)?numberStyles.integer:registered.has(i)
     ? (boldNumbers.includes(i)?numberStyles.boldDecimal:numberStyles.decimal) : text.includes(i)?numberStyles.text:null);
   const weightColors=new Set(colors.weight ?? []), kpiColors=new Set(colors.kpi ?? []);
@@ -104,7 +105,8 @@ function sheetXml({ headers, rows, numeric = [], widths = [], text = [], measure
     const address=`${column(i)}${index+headerRow}`;
     if (index>0 && registered.has(i)) {
       if (value === null || value === undefined || value === '') return `<c r="${address}" s="${styles[i]}"/>`;
-      valid(/^\d+(?:\.\d+)?$/.test(value),'Некорректное число в выгрузке.');
+      const pattern=signed.has(i)?/^-?\d+(?:\.\d+)?$/:/^\d+(?:\.\d+)?$/;
+      valid(pattern.test(value),'Некорректное число в выгрузке.');
       const tone=weightColors.has(i)?weightTone(value):kpiColors.has(i)?kpiTone(value):'';
       const style=coefficientColors.has(i) ? (Number(value)===100?numberStyles.blue:Number(value)<100?numberStyles.red:numberStyles.green) : toneStyle[tone]??styles[i];
       return `<c r="${address}" s="${style}"><v>${value}</v></c>`;

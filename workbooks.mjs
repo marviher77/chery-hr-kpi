@@ -1,21 +1,23 @@
 import { createXlsx, readXlsx } from './xlsx.mjs';
-import { normalizeTaskValue, taskPerformance } from './public/task-math.js';
+import { TASK_SCORING_REVISION, taskPerformance } from './public/task-math.js';
 import { approvalSheet } from './approval-workbook.mjs';
 
-const schema_version='1.1';
-const supportedVersions=new Set(['1.0',schema_version]);
+const schema_version='1.2';
+const supportedVersions=new Set(['1.0','1.1',schema_version]);
 const mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const staffRequired=['employee_key','full_name','brand_code','department_code','team_code','category','effective_from','effective_to'];
 const staffHeaders=[...staffRequired.slice(0,2),'position',...staffRequired.slice(2)];
 const taskRequired=['month','employee_key','task_key','title','description','weight_pct','row_version'];
 const taskValues=['value_target','value_fact'];
+const taskSettings=['calculation_type','value_unit'];
 const orgCodes=['brand_code','department_code','team_code'];
-const taskHeaders=['month','employee_key','task_key','title','description','weight_pct',...taskValues,'completion_pct','row_version',...orgCodes];
+const taskHeaders=['month','employee_key','task_key','title','description','weight_pct',...taskValues,'completion_pct','row_version',...orgCodes,...taskSettings];
 const taskFileHeaders=[...taskHeaders,'contribution_pct','month_status','publication_version','position'];
 const numericFields=new Set(['weight_pct','completion_pct','contribution_pct','row_version','publication_version',...taskValues]);
-const textFields=new Set(['month','employee_key','task_key','position',...orgCodes]);
+const textFields=new Set(['month','employee_key','task_key','position',...orgCodes,...taskSettings]);
 const columnsOf=(headers,fields)=>headers.flatMap((field,index)=>fields.has(field)?[index]:[]);
 const copyColumns=(row,keys)=>keys.map(key=>row[key] ?? null);
+const withTaskSettings=row=>({calculation_type:'RATIO',...row});
 const validDate = value => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0,10)===value;
 const versionNum=value=>/^[1-9]\d{0,13}$/.test(value);
 const units=value=>BigInt(value.replace('.',''));
@@ -47,9 +49,20 @@ function multipart(api,ctx) {
     if (name==='file' && !/filename="[^"\r\n]+\.xlsx"/i.test(header)) api.fail(415,'INVALID_FILE_TYPE','Допускаются только книги .xlsx.');
     offset=end+2;
   }
-  if (!result.file?.length || !['employees','tasks'].includes(result.kind) || !supportedVersions.has(result.schema_version)) api.fail(400,'INVALID_TEMPLATE','Выберите тип импорта и шаблон Excel версии 1.1 или 1.0.');
+  if (!result.file?.length || !['employees','tasks'].includes(result.kind) || !supportedVersions.has(result.schema_version)) api.fail(400,'INVALID_TEMPLATE','Выберите тип импорта и шаблон Excel версии 1.2, 1.1 или 1.0.');
   if (result.file.length>10*1024*1024) api.fail(413,'UPLOAD_TOO_LARGE','Размер книги превышает 10 МБ.');
   return result;
+}
+
+function percentCellAmount(raw) {
+  const number=raw.match(/^([+-]?)(\d{1,16})(?:\.(\d{1,20}))?(?:e([+-]?\d{1,3}))?$/i);
+  if (!number) return null;
+  const [,sign,whole,fraction='',exponent='0']=number;
+  const digits=whole+fraction;
+  const point=whole.length+Number(exponent)+2;
+  const integer=point<=0?'0':digits.slice(0,point).padEnd(point,'0').replace(/^0+(?=\d)/,'');
+  const decimal=(point<0?'0'.repeat(-point)+digits:digits.slice(point)).replace(/0+$/,'');
+  return (sign==='-'?sign:'')+integer+(decimal?'.'+decimal:'');
 }
 
 function readUpload(api,file,kind) {
@@ -64,12 +77,14 @@ function readUpload(api,file,kind) {
   if (head?.rowNo!==1 || !keys.every(key=>headers?.includes(key)) || head.entries.some(entry=>entry?.formula) || headers.some(key=>key && !allowed.has(key)) || new Set(headers.filter(Boolean)).size!==headers.filter(Boolean).length) api.fail(422,'INVALID_HEADERS','Проверьте заголовки листа по актуальному шаблону.');
   const valueColumns=kind==='tasks' && taskValues.every(field=>headers.includes(field));
   if (kind==='tasks' && !valueColumns && taskValues.some(field=>headers.includes(field))) api.fail(422,'INVALID_HEADERS','Для плана и факта укажите оба столбца: value_target и value_fact.');
+  const calculationColumns=kind==='tasks' && taskSettings.some(field=>headers.includes(field));
+  const unitColumn=calculationColumns && headers.includes('value_unit');
   const seen=new Set([1]);
   const rows=data.flatMap(({rowNo,entries})=>{
     if (seen.has(rowNo)) api.fail(422,'INVALID_WORKBOOK','В книге повторяются номера строк.');
     seen.add(rowNo);
     if (!entries.some(entry=>entry?.value?.trim() || entry?.formula)) return [];
-    const fields={}, errors=[];
+    const fields=unitColumn?{value_unit:''}:{}, errors=[], percent_fields=[];
     for (const [index,entry] of entries.entries()) {
       const field=headers[index];
       if (!entry || (!entry.value && !entry.formula)) continue;
@@ -78,23 +93,29 @@ function readUpload(api,file,kind) {
         continue;
       }
       if (!editable.includes(field)) continue;
+      let value=entry.value.trim();
       if (numericFields.has(field) && entry.percentage) {
-        const message=taskValues.includes(field)
-          ? 'Введите число в единицах задачи в обычном числовом формате.'
-          : 'Введите обычное число без процентного формата. Для 80% введите 80.';
-        errors.push({field,code:'PERCENT_FORMAT',message});
+        if (taskValues.includes(field)) {
+          percent_fields.push(field);
+          value=percentCellAmount(value)??value;
+        } else {
+          errors.push({field,code:'PERCENT_FORMAT',message:'Введите обычное число без процентного формата. Для 80% введите 80.'});
+        }
       }
       if (numericFields.has(field) && (entry.type!=='n' || entry.isDate)) {
         errors.push({field,code:'NUMBER_REQUIRED',message:'Укажите значение числом в обычном числовом формате.'});
       }
       if (textFields.has(field) && !['inlineStr','s','str'].includes(entry.type)) {
-        errors.push({field,code:'TEXT_REQUIRED',message:field==='position'?'Укажите должность текстом.':'Используйте текстовый формат, чтобы сохранить ключ или месяц.'});
+        const message=field==='position'?'Укажите должность текстом.'
+          :taskSettings.includes(field)?'Укажите значение в текстовом формате.':'Используйте текстовый формат, чтобы сохранить ключ или месяц.';
+        errors.push({field,code:'TEXT_REQUIRED',message});
       }
-      fields[field]=entry.value.trim();
+      fields[field]=value;
     }
-    return [{sheet,row_no:rowNo,action:errors.length?'ERROR':'UNCHANGED',fields,errors,warnings:[]}];
+    return [{sheet,row_no:rowNo,action:errors.length?'ERROR':'UNCHANGED',fields,errors,warnings:[],
+      ...(percent_fields.length?{percent_fields}:{})}];
   });
-  return {rows,valueColumns};
+  return {rows,valueColumns,calculationColumns};
 }
 
 function rowError(row,field,code,message) {
@@ -200,23 +221,32 @@ function taskInput(row) {
   return {...row.op,...(key?{task_key:key,row_version:row.fields.row_version}:{})};
 }
 
-function taskValuesInput(row, previous, valueColumns) {
+function taskPatch(row, previous, valueColumns, weight, canView) {
   const f=row.fields;
-  if (!valueColumns && previous?.calc_mode==='VALUES') return {mode:'VALUES',input:{},values:{value_target:previous.value_target,value_fact:previous.value_fact}};
-  if (!valueColumns) {
+  const type=f.calculation_type||previous?.calculation_type||'RATIO';
+  const unit=Object.hasOwn(f,'value_unit')?f.value_unit:previous?.value_unit;
+  if (row.percent_fields?.length && (type!=='RATIO'||unit!=='%'||
+    (!canView&&previous&&(f.calculation_type!=='RATIO'||f.value_unit!=='%')))) {
+    for (const field of row.percent_fields) {
+      rowError(row,field,'PERCENT_FORMAT','Процентный формат плана и факта доступен только при единице измерения % и расчёте по плану.');
+    }
+  }
+  const patch={
+    title:f.title,description:f.description||'',weight_pct:weight,
+    ...(f.calculation_type?{calculation_type:f.calculation_type}:{}),
+    ...(Object.hasOwn(f,'value_unit')?{value_unit:f.value_unit||null}:{}),
+  };
+  if (!valueColumns && previous?.calc_mode!=='VALUES' && type==='RATIO') {
     const value=f.completion_pct ? percent(f.completion_pct) : null;
     if (f.completion_pct && value===null) rowError(row,'completion_pct','INVALID_COMPLETION','Укажите неотрицательное число с точностью до двух знаков.');
-    return {mode:'LEGACY',input:{completion_pct:value},values:{completion_pct:value}};
+    patch.completion_pct=value;
   }
-  if (previous && previous.calc_mode!=='VALUES' && taskValues.every(field=>f[field]===undefined)) {
-    return {mode:'LEGACY',input:{},values:{completion_pct:previous.completion_pct}};
+  const preservedLegacy=previous && previous.calc_mode!=='VALUES' && type==='RATIO' &&
+    taskValues.every(field=>f[field]===undefined);
+  if (valueColumns && !preservedLegacy) {
+    for (const field of taskValues) patch[field]=f[field]??null;
   }
-  const values={};
-  for (const field of taskValues) {
-    try { values[field]=normalizeTaskValue(f[field]??null); }
-    catch { rowError(row,field,'INVALID_TASK_VALUE','Укажите неотрицательное число в единицах задачи. Допустимо до 11 целых и 4 дробных цифр.'); }
-  }
-  return {mode:'VALUES',input:values,values};
+  return patch;
 }
 
 function taskPlan(api,ctx,rows,valueColumns) {
@@ -250,16 +280,28 @@ function taskPlan(api,ctx,rows,valueColumns) {
     if (!f.task_key && f.row_version) rowError(row,'row_version','UNEXPECTED_VERSION','Для новой задачи оставьте ключ и версию пустыми.');
     if (f.task_key && seen.has(f.task_key)) rowError(row,'task_key','DUPLICATE_TASK','Ключ задачи повторяется в книге.');
     if (f.task_key) seen.add(f.task_key);
-    const result=taskValuesInput(row,previous,valueColumns);
+    const canView=set.canView===true;
+    const patch=taskPatch(row,previous,valueColumns,weight,canView);
     if (row.errors.length) continue;
+    let updated;
+    try { updated=api.domain.normalizeTaskFields(patch,previous); }
+    catch (error) {
+      if (!error.status) throw error;
+      const field=error.details?.[0]?.field??'employee_key';
+      const message=!canView&&previous&&!f.calculation_type&&taskValues.includes(field)
+        ?'Проверьте значение ячейки.':error.message;
+      rowError(row,field,error.code,message);
+      continue;
+    }
     (observed[f.month] ??= {})[set.monthRecord.brand_id]=set.monthRecord.version;
     for (const brand of [set.org?.brand_id,set.monthRecord.brand_id]) if (brand) brandIds.add(brand);
-    const patch={title:f.title,description:f.description||'',weight_pct:weight,...result.input};
-    const changed=previous && Object.keys(patch).some(field=>(previous[field]??null)!==patch[field]);
-    const modeChanged=previous && (previous.calc_mode??'LEGACY')!==result.mode;
-    row.action=previous?(changed||modeChanged||!set.canView?'UPDATE':'UNCHANGED'):'CREATE';
-    const canView=set.canView===true;
-    if (canView || Object.keys(result.input).length) row.calculated=taskPerformance({calc_mode:result.mode,weight_pct:weight,...result.values});
+    const changed=previous && Object.keys(updated).some(field=>(previous[field]??null)!==updated[field]);
+    row.action=previous?(changed||!canView?'UPDATE':'UNCHANGED'):'CREATE';
+    if (canView||!previous) row.calculated=taskPerformance(updated);
+    else if (Object.hasOwn(patch,'completion_pct')) row.calculated=taskPerformance(patch);
+    else if (patch.calculation_type&&taskValues.every(field=>Object.hasOwn(patch,field))) {
+      row.calculated=taskPerformance({...updated,source_result:null});
+    }
     row.op=patch;
     const group=`${f.month}|${set.record.id}`;
     if (!groups.has(group)) groups.set(group,{month:f.month,employee_key:f.employee_key,canView,total:set.rows.reduce((sum,item)=>sum+units(item.weight_pct),0n),rows:[]});
@@ -308,7 +350,7 @@ function applyTasks(api,ctx,rows) {
 }
 
 function retryTaskPlan(api,ctx,plan) {
-  const rows=plan.rows.map(({sheet,row_no,fields})=>({sheet,row_no,fields,action:'UNCHANGED',errors:[],warnings:[]}));
+  const rows=plan.rows.map(({sheet,row_no,fields,percent_fields})=>({sheet,row_no,fields,percent_fields,action:'UNCHANGED',errors:[],warnings:[]}));
   const verified=taskPlan(api,ctx,rows,Boolean(plan.valueColumns));
   return rows.some(row=>row.action==='ERROR') ? null : {rows,brandIds:verified.brandIds};
 }
@@ -336,9 +378,11 @@ const taskHelp={
   title:['Название задачи','Да','Текст','От 1 до 200 символов','—','Пользователь','Продажи автомобилей'],
   description:['Что измеряется и в каких единицах','Нет','Текст','До 4000 символов','—','Пользователь','Число проданных автомобилей, шт.'],
   weight_pct:['Вес задачи в месячном KPI','Да','Обычное число','От 0,01 до 100, до 2 знаков. Введите 20 для 20%, без знака %','%','Пользователь','20'],
-  value_target:['План','Для расчёта','Обычное число','До 11 целых и 4 дробных цифр. Нулевой/пустой план не даёт процента','единицы задачи','Пользователь','50'],
-  value_fact:['Фактический результат','Для расчёта','Обычное число','Неотрицательное число, до 11 целых и 4 дробных цифр','единицы задачи','Пользователь','60'],
-  completion_pct:['Выполнение: факт ÷ план × 100','Нет','Обычное число','В новом шаблоне рассчитывается системой. При плане 50 и факте 60 результат равен 120%','%','Система','120'],
+  calculation_type:['Правило расчёта','Нет','Текст','RATIO — по плану, TOP_RANK — по месту в рейтинге, BINARY — да/нет. Пусто — прежнее правило или RATIO для новой задачи','—','Пользователь','TOP_RANK'],
+  value_unit:['Единица плана и факта','Нет','Текст до 40 знаков','Только RATIO. Пустая ячейка очищает единицу. При отсутствии столбца прежняя единица сохраняется','—','Пользователь','%'],
+  value_target:['План','Для RATIO и TOP_RANK','Обычное число','RATIO — число больше 0. TOP_RANK — плановое место, целое число от 1. BINARY — пусто или 1','единицы задачи','Пользователь','50 или 10'],
+  value_fact:['Фактический результат','Для расчёта','Обычное число','RATIO — число, можно отрицательное. TOP_RANK — фактическое место, целое от 1. BINARY — 1 (да), 0 (нет), пусто (факт отсутствует)','единицы задачи','Пользователь','60, 13 или 0'],
+  completion_pct:['Выполнение по выбранному правилу','Нет','Обычное число','RATIO — факт ÷ план × 100 с минимумом 0%. TOP_RANK — плановое место ÷ фактическое × 100. BINARY — 100% для 1, 0% для 0','%','Система','120'],
   row_version:['Версия существующей задачи','Для изменения','Целое число','Сохраните версию из выгрузки, для новой задачи — пусто','—','Система при выгрузке','1'],
   ...Object.fromEntries(orgCodes.map(field=>[field,[...orgHelp[field].slice(0,1),'Нет',orgHelp[field][2],'При заполнении должен совпадать с действующим назначением',...orgHelp[field].slice(4)]])),
   contribution_pct:['Вклад: вес × выполнение ÷ 100','Нет','Обычное число','Справочный столбец выгрузки','п. п.','Система','24'],
@@ -363,12 +407,21 @@ function instructions(kind,{forExport=false}={}) {
       ['Версия шаблона',schema_version],
       ['Лист для загрузки',worksheet,'','','Заполняйте строки после заголовка на рабочем листе.'],
       ['Пример','Лист «Пример (не импортируется)»','','','Пример отделён от рабочих данных.'],
+      ...(tasks?[
+        ['Процентные единицы','RATIO с value_unit = %','','Число или формат %','Рост на 10% вводите как 10 или 10%. Снижение на 3% вводите как -3 или -3%. Вес задачи указывайте обычным числом.'],
+        ['Пример рейтинга','TOP_RANK, план 10-е место','','','Факт 13-е место даёт 76,92% выполнения. Факт 8-е место даёт 125%.'],
+        ['Точность','План и факт','','Обычное число','RATIO — до 11 целых и 4 дробных цифр. TOP_RANK — до 11 целых цифр.'],
+      ]:[]),
       ['Проверка','Сначала откройте предпросмотр.','','','Исправьте ошибки и подтвердите загрузку.']
     ]};
-  const exampleRow=tasks?
-    {month:'2026-11',employee_key:'000421',title:'Продажи автомобилей',description:'Число проданных автомобилей, шт.',weight_pct:'20',value_target:'50',value_fact:'60',completion_pct:'120',contribution_pct:'24',position:'Менеджер по продажам',brand_code:'TENET',department_code:'SALES',team_code:'RETAIL'}:
-    {employee_key:'000421',full_name:'Елена Иванова',position:'Менеджер по продажам',brand_code:'TENET',department_code:'SALES',team_code:'RETAIL',category:'BUSINESS',effective_from:'2026-11-01'};
-  const example=taskSheet('Пример (не импортируется)',headers,[copyColumns(exampleRow,headers)]);
+  const person={employee_key:'000421',position:'Менеджер по продажам',brand_code:'TENET',department_code:'SALES',team_code:'RETAIL'};
+  const examples=tasks?[
+    {title:'Продажи автомобилей',weight_pct:'20',calculation_type:'RATIO',value_unit:'шт.',value_target:'50',value_fact:'60'},
+    {title:'Рост выручки',weight_pct:'20',calculation_type:'RATIO',value_unit:'%',value_target:'10',value_fact:'-3'},
+    {title:'Топ-10 продаж',weight_pct:'40',calculation_type:'TOP_RANK',value_target:'10',value_fact:'13'},
+    {title:'Провести встречу',weight_pct:'20',calculation_type:'BINARY',value_fact:'1'},
+  ].map(row=>({...person,month:'2026-11',...row,...taskPerformance(row)})):[{...person,full_name:'Елена Иванова',category:'BUSINESS',effective_from:'2026-11-01'}];
+  const example=taskSheet('Пример (не импортируется)',headers,examples.map(row=>copyColumns(row,headers)));
   return [guide,example];
 }
 
@@ -437,13 +490,28 @@ function quarterlySheet(options,result,brandName) {
     colors:{kpi:[quarterStart],coefficient:[quarterStart+3]}};
 }
 
+function quarterlyGoalsSheet(quarter, employees) {
+  const goalColumns=['title','description','weight_pct',...taskSettings,'value_target','value_target_text',
+    'value_fact','value_fact_text','completion_pct','contribution_pct','comment'];
+  const headers=['quarter','employee_key','full_name','position',...orgCodes,...goalColumns];
+  const rows=employees.flatMap(employee=>(employee.goals||[]).map(goal=>[
+    quarter, employee.employee_key, employee.full_name, employee.position,
+    ...copyColumns(employee.org??{},orgCodes), ...copyColumns(withTaskSettings(goal),goalColumns)
+  ]));
+  return { ...taskSheet('Quarterly goals',headers,rows),
+    widths:[14,18,32,35,15,20,18,38,54,14,18,18,15,40,15,40,18,18,40] };
+}
+
 export function workbooks(api) {
-  const sendFile=(ctx,data,name)=>ctx.reply(Buffer.from(data),200,{'Content-Type':mime,'Content-Disposition':`attachment; filename="${name}.xlsx"`,'X-Workbook-Schema':schema_version});
+  const sendFile=(ctx,data,name,version=schema_version)=>ctx.reply(Buffer.from(data),200,{'Content-Type':mime,'Content-Disposition':`attachment; filename="${name}.xlsx"`,'X-Workbook-Schema':version});
+  const obsoleteTaskPreview=(job,options)=>job.kind==='TASK_IMPORT' && job.status!=='COMMITTED' &&
+    (options??JSON.parse(job.options)).task_scoring_revision!==TASK_SCORING_REVISION;
   const serial = job => {
     const options=JSON.parse(job.options);
+    const obsolete=obsoleteTaskPreview(job,options);
     const counts=JSON.parse(job.counts);
     if (job.kind.endsWith('_IMPORT') && counts.ready===undefined) counts.ready=(counts.total||0)-(counts.error||0);
-    return {id:job.id,kind:job.kind,status:job.status,version:job.version,schema_version:job.schema_version,counts,expires_at:job.expires_at,created_at:job.created_at,error_code:job.error_code,month:options.month,quarter:options.quarter,brand_id:options.brand_id,approval:Boolean(options.approval),source_etag:job.source_etag,file_available:job.status==='COMPLETED'&&job.expires_at>api.now()&&Boolean(job.file_present ?? job.file),links:job.kind.endsWith('_IMPORT')?{rows:`/api/v1/workbooks/imports/${job.id}/rows/`}:{file:`/api/v1/workbooks/exports/${job.id}/file/`}};
+    return {id:job.id,kind:job.kind,status:obsolete?'STALE':job.status,version:job.version,schema_version:job.schema_version,counts,expires_at:job.expires_at,created_at:job.created_at,error_code:obsolete?'PREVIEW_STALE':job.error_code,month:options.month,quarter:options.quarter,brand_id:options.brand_id,approval:Boolean(options.approval),source_etag:job.source_etag,file_available:job.status==='COMPLETED'&&job.expires_at>api.now()&&Boolean(job.file_present ?? job.file),links:job.kind.endsWith('_IMPORT')?{rows:`/api/v1/workbooks/imports/${job.id}/rows/`}:{file:`/api/v1/workbooks/exports/${job.id}/file/`}};
   };
   const find = id => api.get('SELECT id, owner_id,kind,status,version,schema_version,request_key,digest,source_digest,options,source_etag,scope_version,scope_date,owner_epoch,expires_at,created_at,counts,error_code, plan,file IS NOT NULL AS file_present FROM workbook_jobs WHERE id=?',id);
   const replyJob=(ctx,job,status=200)=>ctx.reply(serial(job),status,{ETag:api.etag(job.version)});
@@ -500,11 +568,13 @@ export function workbooks(api) {
       if (old) return replyJob(ctx,old,202);
       const repeated=api.get("SELECT id FROM workbook_jobs WHERE owner_id=? AND kind=? AND source_digest=? AND status='COMMITTED' AND created_at>? ORDER BY created_at DESC LIMIT 1",ctx.user.id,jobKind,digest,new Date(Date.now()-30*86400000).toISOString());
       if (repeated && find(repeated.id).owner_epoch===ctx.user.epoch) return replyJob(ctx,owns(ctx,repeated.id),202);
-      const {rows,valueColumns}=readUpload(api,file,kind);
+      const {rows,valueColumns,calculationColumns}=readUpload(api,file,kind);
       if (!rows.length) api.fail(422,'EMPTY_WORKBOOK','В книге нет строк для проверки.');
       const {observed,brandIds}=kind==='employees'?{observed:{},brandIds:stageStaff(api,ctx,rows)}:taskPlan(api,ctx,rows,valueColumns);
       const counts=countRows(rows), status=counts.error?'INVALID':'READY';
-      const job=insert(ctx,{kind:jobKind,key,digest,source_digest:digest,schema_version:valueColumns?schema_version:sourceSchema,options:{kind,brand_ids:brandIds},status,counts,plan:{observed,valueColumns,rows}});
+      const version=calculationColumns?schema_version:valueColumns?'1.1':sourceSchema;
+      const options={kind,brand_ids:brandIds,...(kind==='tasks'?{task_scoring_revision:TASK_SCORING_REVISION}:{})};
+      const job=insert(ctx,{kind:jobKind,key,digest,source_digest:digest,schema_version:version,options,status,counts,plan:{observed,valueColumns,rows}});
       ctx.audit('IMPORT_PREVIEW','xlsx_job',job.id,{kind,status,counts},null,brandIds);
       return replyJob(ctx,job,202);
     });
@@ -519,8 +589,8 @@ export function workbooks(api) {
     if (!job.kind.endsWith('_IMPORT')) api.fail(404,'NOT_FOUND','Импорт не найден.');
     if (job.expires_at<=api.now()) api.fail(410,'WORKBOOK_EXPIRED','Срок хранения предпросмотра истёк.');
     const plan=JSON.parse(job.plan);
-    if (job.status==='STALE' || job.status!=='COMMITTED' && !planFresh(job,plan) || !api.access.isAdmin(ctx.user) && (job.scope_version!==api.scopeVersion() || job.scope_date!==api.today())) api.fail(409,'PREVIEW_STALE','Данные или права изменились. Проверьте книгу заново.');
-    return api.page(plan.rows.filter(row=>!ctx.query.action || row.action===ctx.query.action).map(({op,...row})=>({...row,ready:row.action!=='ERROR'})),ctx.query);
+    if (job.status==='STALE' || obsoleteTaskPreview(job) || job.status!=='COMMITTED' && !planFresh(job,plan) || !api.access.isAdmin(ctx.user) && (job.scope_version!==api.scopeVersion() || job.scope_date!==api.today())) api.fail(409,'PREVIEW_STALE','Данные или права изменились. Проверьте книгу заново.');
+    return api.page(plan.rows.filter(row=>!ctx.query.action || row.action===ctx.query.action).map(({op,percent_fields,...row})=>({...row,ready:row.action!=='ERROR'})),ctx.query);
   });
   api.route('GET','/workbooks/imports/:id/errors/',ctx=>{
     const job=owns(ctx,ctx.params.id);
@@ -534,6 +604,7 @@ export function workbooks(api) {
       if (!job.kind.endsWith('_IMPORT')) api.fail(404,'NOT_FOUND','Импорт не найден.');
       if (job.status==='COMMITTED') return job;
       if (job.expires_at<=api.now()) api.fail(410,'WORKBOOK_EXPIRED','Срок подтверждения истёк.');
+      if (obsoleteTaskPreview(job)) return null;
       const duplicate=api.get("SELECT id FROM workbook_jobs WHERE id<>? AND owner_id=? AND kind=? AND source_digest=? AND owner_epoch=? AND status='COMMITTED' AND created_at>? ORDER BY created_at DESC LIMIT 1",job.id,ctx.user.id,job.kind,job.source_digest,ctx.user.epoch,new Date(Date.now()-30*86400000).toISOString());
       if (duplicate && (api.access.isAdmin(ctx.user) || job.scope_version===api.scopeVersion() && job.scope_date===api.today())) return find(duplicate.id);
       if (job.status==='STALE') return null;
@@ -594,8 +665,9 @@ export function workbooks(api) {
     }
     const report=allResults(api,ctx,kind==='tasks'?'/tasks/':month?'/reports/monthly/':'/reports/quarterly/',query);
     const reportBrand=brand_id||filters.brand_id;
-    const brandName=reportBrand?api.get('SELECT name FROM brands WHERE id=?',reportBrand)?.name:null;
-    const material=kind==='tasks'?taskSheet('Tasks',taskFileHeaders,report.results.map(row=>copyColumns({...row,...Object.fromEntries(orgCodes.map(field=>[field,row.org?.[field]]))},taskFileHeaders)))
+    const brandName=reportBrand?api.get(`SELECT name FROM brands WHERE id=? UNION ALL
+      SELECT name FROM archived_report_brands WHERE id=? LIMIT 1`,reportBrand,reportBrand)?.name:null;
+    const material=kind==='tasks'?taskSheet('Tasks',taskFileHeaders,report.results.map(row=>copyColumns({...withTaskSettings(row),...Object.fromEntries(orgCodes.map(field=>[field,row.org?.[field]]))},taskFileHeaders)))
       :approval?approvalSheet(options,report,brandName):month?monthlySheet(options,report):quarterlySheet(options,report,brandName);
     const units=approval?'Overview: числовые ячейки с процентным форматом (100% = 1)'
       :formatCaption.join(', ')+' — процентные пункты';
@@ -604,11 +676,15 @@ export function workbooks(api) {
     metadata.rows.unshift(['job_id',id]);
     if (brand_id) metadata.rows.push(['brand_id',brand_id]);
     const sheets=[material,metadata,...(kind==='tasks'?instructions('tasks',{forExport:true}):[])];
+    if (quarter && report.results.some(row=>row.calculation_source==='QUARTER_GOALS')) {
+      metadata.rows.push(['Quarterly goals','weight_pct и completion_pct: проценты. contribution_pct: процентные пункты.']);
+      sheets.push(quarterlyGoalsSheet(quarter,report.results));
+    }
     if (detail && month && kind==='summary') {
-      const keys=['employee_key','position','task_key','title','weight_pct',...taskValues,'completion_pct','contribution_pct'];
+      const keys=['employee_key','position','task_key','title','weight_pct',...taskSettings,...taskValues,'completion_pct','contribution_pct'];
       const tasks=allResults(api,ctx,'/tasks/',Object.fromEntries(Object.entries(query).filter(([key])=>!['readiness','ordering','q'].includes(key)))).results;
       const eligible=new Set(report.results.map(row=>row.employee_key));
-      sheets.push(taskSheet('Details',keys,tasks.filter(task=>eligible.has(task.employee_key)).map(row=>copyColumns(row,keys))));
+      sheets.push(taskSheet('Details',keys,tasks.filter(task=>eligible.has(task.employee_key)).map(row=>copyColumns(withTaskSettings(row),keys))));
     }
     const brandIds=[...new Set([brand_id,...report.results.flatMap(row=>[row.org?.brand_id,...(row.months||[]).map(entry=>entry.org?.brand_id)])].filter(Boolean))];
     const stamp=api.now();
@@ -625,6 +701,6 @@ export function workbooks(api) {
     const data=api.get('SELECT file FROM workbook_jobs WHERE id=?',job.id)?.file;
     if (!data) api.fail(410,'WORKBOOK_EXPIRED','Файл больше недоступен.');
     ctx.audit('EXPORT_DOWNLOADED','xlsx_job',job.id,{},null,JSON.parse(job.options).brand_ids||[]);
-    return sendFile(ctx,data,`chery-${job.kind.toLowerCase()}`);
+    return sendFile(ctx,data,`chery-${job.kind.toLowerCase()}`,job.schema_version);
   });
 }

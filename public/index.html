@@ -8,10 +8,17 @@
   <title>Сводка · Chery HR KPI</title>
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/language.css">
-  <script type="module" src="/app.js"></script>
+  <script defer src="/startup.js"></script>
+  <script type="module" src="/app.js" id="app-entry"></script>
 </head>
 <body>
-  <div id="app"><div class="boot" role="status">Загрузка HR KPI…</div></div>
+  <div id="app">
+    <div class="boot"><div class="boot-content">
+      <p id="boot-status" role="status">Загрузка HR KPI…</p>
+      <p id="boot-help" hidden><a href="">Обновить страницу</a> · <a href="/api/v1/meta/">Проверить подключение</a></p>
+      <noscript>Включите JavaScript в браузере и обновите страницу.</noscript>
+    </div></div>
+  </div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <dialog id="dialog" class="modal" aria-labelledby="dialog-title"></dialog>
 </body>

@@ -1,12 +1,12 @@
 import { completionTone, contributionTone, decimalParts, kpiTone, weightTone } from './metrics.js';
-import { normalizeTaskValue, taskPerformance } from './task-math.js';
+import { normalizeTaskMeasurement, normalizeTaskUnit, taskPerformance } from './task-math.js';
 import { currentLanguage, localeId, setLanguage, t, translateMessage } from './i18n.js';
 import { calendarQuarter, parseTaskRoute, quarterMonths, tasksRoute } from './calendar.js';
 
 const app = document.querySelector('#app');
 const dialog = document.querySelector('#dialog');
 const toast = document.querySelector('#toast');
-const state = { user:null, meta:{}, csrf:null, view:'summary', page:1, rowPage:1, month:'', quarter:'', employeeQuarter:'', taskQuarter:'', taskEmployee:'', taskEmployeeId:'', kind:'month', org:{}, filter:{}, order:'', version:'', historyBrand:'', periodBrand:'', periodKind:'month', approval:new Map() };
+const state = { user:null, meta:{}, csrf:null, view:'summary', page:1, rowPage:1, month:'', quarter:'', employeeQuarter:'', taskQuarter:'', taskQuarterView:'goals', taskEmployee:'', taskEmployeeId:'', kind:'month', org:{}, filter:{}, order:'', version:'', historyBrand:'', archivedBrands:[], periodBrand:'', periodKind:'month', approval:new Map(), orgMode:'list', orgExpanded:new Map() };
 const h = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 const enc = encodeURIComponent;
 const numberFormats = new Map();
@@ -30,8 +30,8 @@ function kpiValue(value){
  const tone=kpiTone(value);
  return tone?'<strong class="colored-value '+tone+'">'+percent(value)+'</strong>':percent(value);
 }
-function weightValue(value){
- const tone=weightTone(value);
+function weightValue(value,target){
+ const tone=weightTone(value,{target});
  return tone?'<strong class="colored-value '+tone+'">'+percent(value)+'</strong>':percent(value);
 }
 function bonusValue(value){
@@ -39,12 +39,20 @@ function bonusValue(value){
  return formatted==='—'?formatted:'<strong class="bonus-value">'+formatted+'</strong>';
 }
 function coefficientValue(value){
- const units=weightHundredths(value);
+ const units=percentHundredths(value);
  if(units===null)return percent(value);
  const tone=units===10000n?'weight-full':units<10000n?'kpi-low':'kpi-high';
  return '<strong class="colored-value '+tone+'">'+percent(value)+'</strong>';
 }
-function weightHundredths(value){
+function coefficientCell(row,quarter){
+ const value=coefficientValue(row.coefficient_pct);
+ if(!row.can_edit_coefficient)return value;
+ const edit=t("Изменить коэффициент");
+ const label=edit+' · '+percent(row.coefficient_pct);
+ return '<button type="button" class="coefficient-button" data-action="coefficient-edit" data-value="'+h(JSON.stringify([quarter,row.employee_key]))+
+  '" aria-haspopup="dialog" aria-label="'+h(label)+'" title="'+h(edit)+'">'+value+'</button>';
+}
+function percentHundredths(value){
  const decimal=decimalParts(value);
  return decimal&&decimal.digits<=2?decimal.units*10n**BigInt(2-decimal.digits):null;
 }
@@ -75,9 +83,10 @@ const uploadAccess = () => hasBrands() || (!staff() && (state.user?.upload_scope
 const viewAccess = () => hasBrands() || employee() || (!staff() && (state.user?.view_scopes || []).length>0);
 const recordDeletion = () => admin() || hr() && state.user.delete_records===true;
 const labels = {ADMIN:'Администратор', HR:'HR', DIRECTOR:'Директор', DEPARTMENT_DIRECTOR:'Директор', TEAM_LEAD:'Тимлид', OPEN:'Открыт', LOCKED:'Закрыт', PARTIAL:'Частично закрыт', READY:'Готово', INCOMPLETE:'Нужно заполнить', CURRENT:'Готово · открытый', PROVISIONAL:'Предварительный', FINAL:'Итоговый', OUT_OF_EMPLOYMENT:'Вне периода занятости', BUSINESS:'Business', SUPPORT:'Support', ACTIVE:'Активна', INACTIVE:'Отключена', PENDING:'Ожидает активации', COMPLETED:'Готово', COMMITTED:'Применено', INVALID:'Есть ошибки', ERROR:'Ошибка', SUCCESS:'Выполнено', QUEUED:'В очереди', PROCESSING:'Обработка', FAILED:'Ошибка', STALE:'Данные изменились', CREATE:'Создание', UPDATE:'Обновление', UNCHANGED:'Без изменений', NO_TASKS:'Нет задач', NO_PLAN:'Нет задач', TOTAL_WEIGHT_NE_100:'Сумма весов отличается от 100%', MISSING_FACT:'Факт не внесён', FACT_MISSING:'Факт не внесён', TASK_VERSION_CONFLICT:'Версия задачи устарела'};
-Object.assign(labels,{EMPLOYEE:'Сотрудник',WEIGHT_TOTAL_INVALID:'Сумма весов отличается от 100%',MISSING_COMPLETION:'Факт не внесён',FAILURE:'Ошибка'});
+Object.assign(labels,{EMPLOYEE:'Сотрудник',WEIGHT_TOTAL_INVALID:'Сумма весов отличается от 100%',MISSING_COMPLETION:'Факт не внесён',FAILURE:'Ошибка',
+ NO_GOALS:'Нет квартальных целей',WEIGHT_TOTAL:'Сумма весов отличается от 100%'});
 const label = value => Object.hasOwn(labels,value) ? t(labels[value]) : value || '—';
-const pages = {summary:['Сводка','grid'],employees:['Сотрудники','users'],tasks:['Задачи','tasks'],excel:['Excel','file'],periods:['Закрытие периодов','calendar'],org:['Оргструктура','org'],users:['Учётные записи','shield'],audit:['Аудит','clock']};
+const pages = {summary:['Сводка','grid'],employees:['Сотрудники','users'],tasks:['Задачи','tasks'],excel:['Excel','file'],periods:['Закрытие периодов','calendar'],org:['Оргструктура','org'],users:['Учётные записи','shield'],audit:['Аудит','clock'],backups:['Резервные копии','download']};
 const pageLabel = id => t(employee()&&id==='tasks'?'Мои задачи':pages[id][0]);
 const glyph = {
  logo:'M4 18v-6m5 6V9m5 9V6m5 12V3M3 21h18',grid:'M3 3h7v8H3zm11 0h7v5h-7zM3 15h7v6H3zm11-3h7v9h-7z',
@@ -162,9 +171,21 @@ async function api(path,{method='GET',body,query={},etag,idempotency}={}){
  if(etag) headers['If-Match']=etag;
  if(idempotency) headers['Idempotency-Key']=idempotency;
  if(body!=null && !(body instanceof FormData)){headers['Content-Type']='application/json';body=JSON.stringify(body);}
- let response;
- try {response=await fetch(url,{method,headers,body,credentials:'same-origin'});} catch {throw new Error(t("Сервис недоступен. Повторите попытку."));}
- const data=response.status===204?null:await response.json().catch(()=>null);
+ const controller=method==='GET'&&typeof AbortController==='function'?new AbortController():null;
+ const timeout=controller?setTimeout(()=>controller.abort(),12000):null;
+ let response,data=null;
+ try {
+  response=await fetch(url,{method,headers,body,credentials:'same-origin',signal:controller?.signal});
+  if(response.status!==204)data=await response.json().catch(error=>{
+   if(controller?.signal.aborted)throw error;
+   if(response.ok)throw new Error(t("Сервер вернул неожиданный ответ. Обновите страницу."));
+   return null;
+  });
+ } catch(error) {
+  if(controller?.signal.aborted)throw new Error(t("Сервер не ответил вовремя. Проверьте подключение и повторите попытку."));
+  if(response)throw error;
+  throw new Error(t("Сервис недоступен. Повторите попытку."));
+ } finally {if(timeout!==null)clearTimeout(timeout);}
  if(!response.ok) {
   const message=data?.message?translateMessage(data.message):`${t('Запрос завершился с кодом')} ${response.status}.`;
   throw Object.assign(new Error(message),{status:response.status,code:data?.code,requestId:data?.request_id,details:data?.details});
@@ -240,15 +261,18 @@ function rememberSummaryQuarter(value){
 }
 const periodOptions = kind => (kind==='quarter'?state.quarters:state.months).map(row=>[current(row),kind==='quarter'?quarterName(current(row)):monthName(current(row))]);
 const periodLabel = kind => t(kind==='quarter'?'Квартал':'Месяц');
-const selection = ({switchKind=false,kind=state.kind,kindAction='kind',status='',version='',history=false,brand=''}={}) => '<div class="period-row"><div class="period-controls">'+
- (switchKind?'<div class="segment" aria-label="'+h(t("Тип периода"))+'" role="group">'+['month','quarter'].map(id=>'<button type="button" data-action="'+kindAction+'" data-value="'+id+'" aria-pressed="'+(kind===id)+'">'+h(periodLabel(id))+'</button>').join('')+'</div>':'')+
+const periodModeSwitch = (kind,action) => '<div class="segment" aria-label="'+h(t("Тип периода"))+'" role="group">'+
+ ['month','quarter'].map(id=>'<button type="button" data-action="'+action+'" data-value="'+id+'" aria-pressed="'+(kind===id)+'">'+h(periodLabel(id))+'</button>').join('')+'</div>';
+const selection = ({switchKind=false,kind=state.kind,kindAction='kind',status='',version='',history=false,brand='',leading=''}={}) => '<div class="period-row"><div class="period-controls">'+
+ leading+(switchKind?periodModeSwitch(kind,kindAction):'')+
  (switchKind&&kind==='quarter' ? select('quarter',periodLabel('quarter'),periodOptions('quarter'),state.quarter,state.quarters.length?'':t("Нет кварталов"),'data-period="quarter"') :
    select('month',periodLabel('month'),periodOptions('month'),state.month,state.months.length?'':t("Нет месяцев"),'data-period="month"'))+brand+
  (status?pill(status):'')+(version?("<span class=\"cell-sub\">"+t("Версия "))+h(version)+'</span>':'')+'</div>'+
  (history&&periodAccess()?button(t("История версий"),'history','','compact','clock'):'')+'</div>';
 async function context(){
  if(employee()){
-  state.months=await all('months/');state.quarters=[];state.org={brands:[],departments:[],teams:[]};
+  [state.months,state.quarters]=await Promise.all([all('months/'),all('quarters/')]);
+  state.org={brands:[],departments:[],teams:[]};
  }else{
   [state.months,state.quarters,state.org.brands,state.org.departments,state.org.teams]=await Promise.all([
    all('months/'),all('quarters/'),...['brands','departments','teams'].map(kind=>all('org/'+kind+'/',staff()?{include_archived:true}:{}))
@@ -266,7 +290,7 @@ async function context(){
   state.quarter=current(state.quarters.find(row=>current(row)===saved)||state.quarters.find(row=>current(row)===active)||state.quarters[0])||'';
  }
  if(!state.org.brands.some(row=>row.id===state.periodBrand))state.periodBrand=state.org.brands[0]?.id || '';
- if(!state.org.brands.some(row=>row.id===state.historyBrand))state.historyBrand='';
+ if(!state.org.brands.some(row=>row.id===state.historyBrand)&&!state.archivedBrands.some(row=>row.id===state.historyBrand))state.historyBrand='';
 }
 const query = extra => ({...state.filter,page:state.page,page_size:20,ordering:state.order,...extra});
 const search = placeholder => '<label class="search-field">'+icon('search')+'<input class="input" type="search" name="q" aria-label="'+h(placeholder)+'" placeholder="'+h(placeholder)+'" value="'+h(state.filter.q)+'"></label>';
@@ -313,7 +337,7 @@ function shell(){
  const { user }=state;
  const scope=admin()?t("Все бренды"):hr()?assignedBrands().map(id=>unitName(unit('brands',id))).filter(Boolean).join(', ')||t("Бренды не назначены"):employee()?t("Только свои задачи"):
   `${t("Просмотр: ")}${number(user.view_scopes?.length)}${t(" · Загрузка: ")}${number(user.upload_scopes?.length)}`;
- const management=[...(periodAccess()?['periods']:[]),...(staff()?['org','users']:[]),...(audits()?['audit']:[])];
+ const management=[...(periodAccess()?['periods']:[]),...(staff()?['org','users']:[]),...(audits()?['audit']:[]),...(admin()?['backups']:[])];
  document.title=active+' · Chery HR KPI';
  app.innerHTML='<div class="layout"><aside class="sidebar" id="sidebar">'+brand()+("<nav aria-label=\""+t("Разделы")+"\"><div class=\"nav-group\"><p class=\"nav-title\">"+t("Рабочая область")+"</p>")+
   nav(employee()?['tasks']:['summary','employees','tasks','excel'])+'</div>'+(management.length?("<div class=\"nav-group\"><p class=\"nav-title\">"+t("Управление")+"</p>")+nav(management)+'</div>':'')+
@@ -322,7 +346,7 @@ function shell(){
   '<div class="top-profile"><span class="profile-icon" aria-hidden="true">'+(admin()?t("АД"):hr()?'HR':employee()?t("С"):user.role==='TEAM_LEAD'?t("ТЛ"):t("Д"))+'</span><div class="profile-details"><strong>'+h(user.email)+'</strong><small title="'+h(scope)+'">'+h(label(user.role)+' · '+scope)+'</small></div>'+
   languageSwitch()+button('','logout','','quiet icon-button','logout',t("Выйти"))+("</div></header><main class=\"content\" id=\"content\"><div class=\"empty\" role=\"status\">"+t("Загрузка данных…")+"</div></main></div></div>");
 }
-function authView(){
+function authView(loadError=null){
  document.title=t("Вход · Chery HR KPI");
  const mode=state.authMode || 'login';
  const login=mode==='login';
@@ -332,7 +356,8 @@ function authView(){
   '<main class="auth-main">'+languageSwitch('auth-language')+'<section class="auth-card"><h2>'+authTitle+'</h2><p>'+h(login?t("Войдите с корпоративной учётной записью."):reset?t("Укажите корпоративную почту."):t("Введите пароль длиной от 12 символов."))+'</p><form class="form">'+
   (login||reset?field(t("Корпоративный email"),'email',{type:'email',required:true,placeholder:'name@company.ru',attr:'autocomplete="username"'}):'')+
   (!reset?field(login?t("Пароль"):t("Новый пароль"),'password',{type:'password',required:true,attr:'autocomplete="'+(login?'current-password':'new-password')+'"'}):'')+
-  errors+submit(login?t("Войти"):reset?t("Продолжить"):t("Сохранить пароль"))+'</form><div class="auth-actions">'+
+  (loadError?'<div class="form-errors error-box" role="alert">'+eText(loadError)+'</div>':errors)+
+  submit(login?t("Войти"):reset?t("Продолжить"):t("Сохранить пароль"))+'</form><div class="auth-actions">'+
   (login?button(t("Восстановить пароль"),'auth-reset','','quiet'):button(t("Ко входу"),'auth-login','','quiet'))+'</div></section></main></div>';
  const authForm=app.querySelector('form');
  if(reset&&state.authResetMessage){authForm.outerHTML=notice(translateMessage(state.authResetMessage));return;}
@@ -366,33 +391,38 @@ function brandBars(items) {
  }).join('')+'</div>';
 }
 const chartLegend=()=>("<div class=\"kpi-legend\" aria-hidden=\"true\"><span>"+t("● KPI месяца")+"</span><span>– – 100%</span><span>· · 80%</span></div>");
-function kpiChart(months,quarter=state.quarter){
- const match=String(quarter).match(/^(\d{4})-Q([1-4])$/);
- if(!match)return '';
- const start=(Number(match[2])-1)*3+1;
+function kpiChart(months,quarter=state.quarter,{expanded=false}={}){
+ const period=quarterMonths(quarter);
+ if(!period.length)return '';
+ const left=expanded?41:21, step=expanded?115:66;
+ const height=expanded?66:27, baseline=expanded?76:34;
  const values=new Map((months||[]).map(row=>[row.month,row]));
  const monthFormat=new Intl.DateTimeFormat(localeId(),{month:'short',timeZone:'UTC'});
- const points=[0,1,2].map(index=>{
-  const month=`${match[1]}-${String(start+index).padStart(2,'0')}`;
+ const points=period.map((month,index)=>{
   const row=values.get(month);
   const kpi=row?.state==='OUT_OF_EMPLOYMENT'?null:row?.kpi_pct;
-  const value=kpi!=null&&Number.isFinite(Number(kpi))?Number(kpi):null;
-  return {month,short:monthFormat.format(new Date(month+'-01T12:00:00Z')).replace(/\.$/,''),kpi:value,x:21+66*index,raw:kpi};
+  const value=kpi!=null&&kpi!==''&&Number.isFinite(Number(kpi))?Number(kpi):null;
+  return {month,short:monthFormat.format(new Date(month+'-01T12:00:00Z')).replace(/\.$/,''),kpi:value,x:left+step*index,raw:kpi};
  });
- const height=27,baseline=34;
- const max=Math.max(105,...points.map(point=>point.kpi??0));
- const min=Math.min(0,...points.map(point=>point.kpi??0));
+ const valid=points.filter(point=>point.kpi!==null);
+ const max=expanded?Math.max(110,...valid.map(point=>point.kpi+5)):Math.max(105,...valid.map(point=>point.kpi));
+ const min=expanded?Math.min(75,...valid.map(point=>point.kpi-5)):Math.min(0,...valid.map(point=>point.kpi));
  const y=value=>(baseline-height*(value-min)/(max-min)).toFixed(2);
  const segments=[];
  for(const [index,point] of points.entries()){
   const previous=points[index-1];
   if(point.kpi!==null&&previous?.kpi!=null)segments.push(`<line class="kpi-chart-series" x1="${previous.x}" y1="${y(previous.kpi)}" x2="${point.x}" y2="${y(point.kpi)}"/>`);
  }
- const references=[100,80].map(threshold=>`<line class="kpi-chart-threshold kpi-chart-threshold-${threshold}" x1="21" y1="${y(threshold)}" x2="153" y2="${y(threshold)}${("\"><title>"+t("Порог "))}${threshold}%</title></line>`).join('');
- const dots=points.map(point=>point.kpi===null?'':`<circle class="${kpiTone(point.raw)}" cx="${point.x}" cy="${y(point.kpi)}" r="3.4"><title>${h(monthName(point.month))} · ${percent(point.raw)}</title></circle>`).join('');
- const monthsText=points.map(point=>`<text x="${point.x}" y="49" text-anchor="middle">${h(point.short)}</text>`).join('');
+ const references=[100,80].map(threshold=>{
+  const position=y(threshold);
+  const showLabel=expanded&&(threshold===100||Number(y(80))-Number(y(100))>=11);
+  return `<line class="kpi-chart-threshold kpi-chart-threshold-${threshold}" x1="${left}" y1="${position}" x2="${left+2*step}" y2="${position}"><title>${h(t("Порог ")+threshold+'%')}</title></line>`+
+   (showLabel?`<text x="${left-7}" y="${position}" text-anchor="end" dominant-baseline="central">${threshold}%</text>`:'');
+ }).join('');
+ const dots=valid.map(point=>`<circle class="${kpiTone(point.raw)}" cx="${point.x}" cy="${y(point.kpi)}" r="${expanded?4.4:3.4}"><title>${h(monthName(point.month))} · ${percent(point.raw)}</title></circle>`).join('');
+ const monthsText=points.map(point=>`<text x="${point.x}" y="${expanded?94:49}" text-anchor="middle">${h(point.short)}</text>`).join('');
  const description=points.map(point=>`${monthName(point.month)} ${point.kpi===null?t("нет данных"):percent(point.raw)}`).join(', ');
- return `<svg class="kpi-chart" viewBox="0 0 174 53" role="img" aria-label="${h(`${t("KPI по месяцам. ")}${description}${t(". Пороги 80 и 100 процентов.")}`)}">${references}${segments.join('')}${dots}${monthsText}</svg>`;
+ return `<svg class="kpi-chart" viewBox="${expanded?'0 0 300 102':'0 0 174 53'}" role="img" aria-label="${h(`${t("KPI по месяцам. ")}${description}${t(". Пороги 80 и 100 процентов.")}`)}">${references}${segments.join('')}${dots}${monthsText}</svg>`;
 }
 const historyScope=()=>state.version?{publication_version:state.version,brand_id:state.historyBrand}:{};
 async function summaryView(){
@@ -400,7 +430,8 @@ async function summaryView(){
  const id=monthly?state.month:state.quarter;
  const extraExport=(monthly?button(t("Excel с задачами"),'export-summary-detail','','','download'):'')+
   (periodAccess()?button(t("На согласование"),'approval-export','','','download'):'');
- const controls=title(t("Сводка KPI"),t("Выполнение задач и ставки премий по сотрудникам"),id&&viewAccess()?extraExport+button(t("Выгрузить Excel"),'export-summary','','primary','download'):'');
+ const controls=title(t("Сводка KPI"),monthly?t("Выполнение задач и ставки премий по сотрудникам"):t("Квартальные цели и бонусы сотрудников"),
+  id&&viewAccess()?extraExport+button(t("Выгрузить Excel"),'export-summary','','primary','download'):'');
  if(!id) return controls+selection({switchKind:true})+panel(t("Результаты"),empty(t("Создайте календарный месяц, чтобы начать работу.")),periodAccess()?button(t("Создать месяц"),'add-period','','primary','add'):'');
  const scoped=Object.values(state.filter).some(Boolean);
  const [report,ready]=await Promise.all([
@@ -423,10 +454,10 @@ async function summaryView(){
  const tableRows=reportRows.map(row=>tr(person(row,'report-detail'),orgCell(row),pill(row.category),
   ...(monthly?[weightValue(row.total_weight_pct)]:[]),
   monthly?kpiValue(row.kpi_pct):'<div class="quarter-kpi">'+kpiValue(row.kpi_pct)+kpiChart(row.months,id)+'</div>',
-  ...(monthly?[bonusValue(row.bonus_pct)]:[bonusValue(row.accrued_bonus_pct),'<div class="coefficient-cell">'+coefficientValue(row.coefficient_pct)+
-   (row.can_edit_coefficient?button(t("Изменить"),'coefficient-edit',JSON.stringify([id,row.employee_key]),'compact','edit'):'')+'</div>',bonusValue(row.final_bonus_pct)]),
+  ...(monthly?[bonusValue(row.bonus_pct)]:[bonusValue(row.accrued_bonus_pct),coefficientCell(row,id),bonusValue(row.final_bonus_pct)]),
   pill(monthly?(row.readiness || (row.status==='LOCKED'?'READY':'INCOMPLETE')):row.kpi_pct==null?'INCOMPLETE':'READY')));
- const version=state.version?`${data.publication_version || state.version} · ${unitName(unit('brands',state.historyBrand))}`:data.publication_version;
+ const historyBrand=unit('brands',state.historyBrand)||state.archivedBrands.find(row=>row.id===state.historyBrand);
+ const version=state.version?`${data.publication_version || state.version} · ${unitName(historyBrand)}`:data.publication_version;
  return controls+selection({switchKind:true,status:data.status,version,history:true})+
   '<div class="metric-grid">'+metric(t("Сотрудники"),number(employeeCount),t("В выбранной области"),'users')+
     metric(t("Результаты готовы"),number(nReady)+' <span>/ '+number(employeeCount)+'</span>',t("Все веса и факты внесены"),'check','green')+
@@ -442,7 +473,7 @@ async function render(){
  const id=++renderNumber;
  shell();
  try{
-  const renderers={summary:summaryView,employees:()=>employeesView(),tasks:()=>tasksView(),excel:()=>excelView(),periods:()=>periodsView(),org:()=>orgView(),users:()=>usersView(),audit:()=>auditView()};
+  const renderers={summary:summaryView,employees:()=>employeesView(),tasks:()=>tasksView(),excel:()=>excelView(),periods:()=>periodsView(),org:()=>orgView(),users:()=>usersView(),audit:()=>auditView(),backups:()=>backupsView()};
   const body=await renderers[state.view]();
   if(id===renderNumber){
    app.querySelector('#content').innerHTML=body;
@@ -457,30 +488,35 @@ async function render(){
 async function navigate(){
  if(!state.user)return;
  const [key,params]=location.hash.slice(1).split('?');
- const allow=Object.hasOwn(pages,key)&&(key!=='periods'||periodAccess())&&(!['org','users'].includes(key)||staff())&&(key!=='audit'||audits());
+ const allow=Object.hasOwn(pages,key)&&(key!=='periods'||periodAccess())&&(!['org','users'].includes(key)||staff())&&(key!=='audit'||audits())&&(key!=='backups'||admin());
  const next=employee()?'tasks':allow?key:'summary';
  if(next!==state.view) {state.view=next;state.page=1;state.filter={};state.order='';state.version='';}
  if(next==='tasks'){
-  const {quarter,employeeKey,employeeId}=parseTaskRoute(employee()?undefined:params);
-  if(quarter!==state.taskQuarter||employeeKey!==state.taskEmployee||employeeId!==state.taskEmployeeId)state.page=1;
-  state.taskQuarter=quarter;state.taskEmployee=employeeKey;state.taskEmployeeId=employeeId;
+  const route=parseTaskRoute(params);
+  const quarter=route.quarter;
+  const quarterView=employee()?'goals':route.quarterView;
+  const employeeKey=employee()?'':route.employeeKey;
+  const employeeId=employee()?'':route.employeeId;
+  if(Boolean(quarter)!==Boolean(state.taskQuarter)||quarterView!==state.taskQuarterView){state.filter={};state.order='';}
+  if(quarter!==state.taskQuarter||quarterView!==state.taskQuarterView||employeeKey!==state.taskEmployee||employeeId!==state.taskEmployeeId)state.page=1;
+  state.taskQuarter=quarter;state.taskQuarterView=quarterView;state.taskEmployee=employeeKey;state.taskEmployeeId=employeeId;
  }
  await render();
 }
 async function boot(){
  markDocumentLanguage();
- const spinner=app.querySelector('.boot');
+ const spinner=app.querySelector('#boot-status');
  if(spinner)spinner.textContent=t('Загрузка HR KPI…');
  document.title=t('Сводка')+' · Chery HR KPI';
- const meta=await api('meta/').then(item=>item.data).catch(()=>({}));
- state.meta=meta || {};
  const passwordPath=location.pathname.match(/^\/password\/(activate|reset-confirm)\/?$/);
  if(passwordPath){state.authMode=passwordPath[1];authView();return;}
+ const metadata=api('meta/').then(({data})=>{state.meta=data||{};}).catch(()=>{});
  try {
   const {data}=await api('auth/me/');state.user=data.user || data;
  }catch(error){
-  authView();if(error.status!==401)flash(error.message,true);return;
+  authView(error.status===401?null:error);return;
  }
+ await metadata;
  await context().catch(error=>flash(error.message,true));
  await navigate();
 }
@@ -489,9 +525,10 @@ app.addEventListener('change', async event=>{
  if(input.matches('[data-employee-period]')){
   const [year,part]=directoryQuarter().split('-Q');
   state.employeeQuarter=input.name==='year'?`${input.value}-Q${part}`:`${year}-Q${input.value}`;
+  state.page=1;
   await render();
  } else if(input.matches('[data-task-quarter]')){
-  await go(tasksRoute({quarter:input.value,employeeKey:state.taskEmployee,employeeId:state.taskEmployeeId}));
+  await go(tasksRoute({quarter:input.value,quarterView:state.taskQuarterView,employeeKey:state.taskEmployee,employeeId:state.taskEmployeeId}));
  } else if(input.matches('[data-period-brand]')){
   state.periodBrand=input.value;
   state.filter={};state.page=1;await render();
@@ -517,6 +554,11 @@ app.addEventListener('submit',async event=>{
  state.filter=Object.fromEntries([...new FormData(event.target)].map(([key,val])=>[key,val.trim()]).filter(([,val])=>val));
  state.page=1;await render();
 });
+app.addEventListener('toggle',event=>{
+ const branch=event.target.dataset?.orgBranch;
+ if(!branch||!event.target.isConnected)return;
+ state.orgExpanded.set(branch,event.target.open);
+},true);
 window.addEventListener('hashchange',navigate);
 async function go(view){
  if(location.hash==='#'+view)await navigate();
@@ -577,9 +619,20 @@ document.addEventListener('click',async event=>{
    case 'employee-delete':await employeeDelete(value);break;
    case 'assignment-cancel':{const [key,id]=JSON.parse(value);await cancelAssignment(key,id);break;}
    case 'employee-quarter-tasks':{const [employeeKey,employeeId]=JSON.parse(value);dialog.close();await go(tasksRoute({quarter:directoryQuarter(),employeeKey,employeeId}));break;}
-   case 'employee-tasks':dialog.close();await go(tasksRoute({quarter:state.view==='tasks'?state.taskQuarter:'',employeeKey:value,employeeId:state.taskEmployee===value?state.taskEmployeeId:''}));break;
-   case 'unfilter-tasks':await go(tasksRoute({quarter:state.taskQuarter}));break;
-   case 'tasks-month-mode':await go(tasksRoute({employeeKey:state.taskEmployee,employeeId:state.taskEmployeeId}));break;
+   case 'employee-tasks':dialog.close();await go(tasksRoute({quarter:state.view==='tasks'?state.taskQuarter:'',quarterView:'months',employeeKey:value,employeeId:state.taskEmployee===value?state.taskEmployeeId:''}));break;
+   case 'unfilter-tasks':await go(tasksRoute({quarter:state.taskQuarter,quarterView:state.taskQuarterView}));break;
+   case 'tasks-period-mode':await switchTaskMode(value);break;
+   case 'open-quarter-goals':
+   case 'open-quarter-months':{
+    const [quarter,employeeKey,employeeId]=JSON.parse(value);
+    dialog.close();
+    await go(tasksRoute({quarter,quarterView:action==='open-quarter-months'?'months':'goals',employeeKey,employeeId}));
+    break;
+   }
+   case 'goal-new':await goalEditor(value);break;
+   case 'goal-edit':await goalEditor(...JSON.parse(value));break;
+   case 'goal-remove':await removeGoal(...JSON.parse(value));break;
+   case 'goal-weights':await editGoalWeights(value);break;
    case 'report-detail':await reportDetail(value);break;
    case 'task-new':await chooseTaskMonth(month=>taskEditor(value,undefined,undefined,month));break;
    case 'task-edit':{const [key,task,month]=JSON.parse(value);await taskEditor(key,task,undefined,month);break;}
@@ -591,6 +644,7 @@ document.addEventListener('click',async event=>{
    case 'export-summary-detail':await summaryExport(true);break;
    case 'export-tasks':await chooseTaskMonth(month=>createExport({kind:'tasks',month,filters:{...reportFilters(),...(state.taskEmployee?{employee_key:state.taskEmployee}:{})}}),{includeClosed:true});break;
    case 'add-period':addPeriod();break;
+   case 'add-quarter':addQuarter();break;
    case 'approval-export':approvalExport();break;
    case 'period-lock':await lockPeriod();break;
    case 'period-reopen':await reopenPeriod();break;
@@ -601,6 +655,13 @@ document.addEventListener('click',async event=>{
    case 'download-file':await download(value);break;
    case 'commit-import':await commitImport();break;
    case 'unit-new':await unitForm(value);break;
+   case 'org-mode':{
+    if(state.orgMode===value||!['list','tree'].includes(value))break;
+    state.orgMode=value;
+    await render();
+    app.querySelector('[data-action="org-mode"][data-value="'+value+'"]')?.focus?.();
+    break;
+   }
    case 'toggle-org':state.orgActive=!state.orgActive;await render();break;
    case 'unit-edit':{const [kind,id]=JSON.parse(value);await unitForm(kind,id);break;}
    case 'unit-delete':{const [kind,id]=JSON.parse(value);await unitDelete(kind,id);break;}
@@ -616,15 +677,23 @@ document.addEventListener('click',async event=>{
    }
    case 'audit-detail':await auditDetail(value);break;
    case 'audit-restore':await confirmAuditRestore(value);break;
+   case 'backup-kind':state.filter.backupKind=value;state.page=1;await render();break;
+   case 'backup-create':await createBackup(target);break;
   }
  }catch(error){flash(error.message+(error.requestId?' · '+error.requestId:''),true);}
 });
 dialog.addEventListener('close',()=>{state.retryDialog=null;});
-boot();
+boot().catch(error=>{
+ const spinner=app.querySelector('#boot-status');
+ const help=app.querySelector('#boot-help');
+ if(spinner&&help){spinner.textContent=error.message;help.hidden=false;}
+ else flash(error.message,true);
+});
 
 function resetLogin(){
- state.user=null;state.csrf=null;state.authMode='login';state.workbook=null;state.taskEmployee='';state.taskEmployeeId='';state.taskQuarter='';state.employeeQuarter='';state.quarter='';
- state.filter={};state.order='';state.version='';state.historyBrand='';state.periodBrand='';state.periodKind='month';state.page=1;state.approval.clear();dialog.close();authView();
+ state.user=null;state.csrf=null;state.authMode='login';state.workbook=null;state.taskEmployee='';state.taskEmployeeId='';state.taskQuarter='';state.taskQuarterView='goals';state.employeeQuarter='';state.quarter='';
+ state.filter={};state.order='';state.version='';state.historyBrand='';state.archivedBrands=[];state.periodBrand='';state.periodKind='month';state.page=1;state.approval.clear();
+ state.orgMode='list';state.orgExpanded.clear();dialog.close();authView();
 }
 
 const directoryQuarter=()=>state.employeeQuarter||storedSummaryQuarter()||calendarQuarter(state.meta.today)||state.quarter;
@@ -636,11 +705,13 @@ function employeePeriods(){
   select('quarter',t("Квартал"),['1','2','3','4'].map(value=>[value,quarterName(`${year}-Q${value}`)]),part,'','data-employee-period')+'</div></div>';
 }
 async function employeesView(){
- const {data}=await api('employees/',{query:query({include_inactive:staff()?'true':''})});
+ const {data}=await api('employees/',{query:query({quarter:directoryQuarter(),include_inactive:staff()?'true':''})});
  const items=rows(data).map(row=>tr(person(row,'employee-quarter-tasks'),orgCell(row),pill(row.category),pill(row.is_active?'ACTIVE':'INACTIVE',row.archived_at?t("В архиве"):row.is_active?t("Работает"):t("Назначение завершено")),
   row.assignment?.effective_from?date(row.assignment.effective_from):'—',button(t("Карточка"),'employee',row.employee_key,'compact','more')));
+ const list=items.length?table([[t("Сотрудник"),'full_name'],t("Подразделение"),t("Категория"),t("Статус"),t("Начало назначения"),t("Действия")],items,pagination(data)):
+  empty(t("Сотрудники с задачами за выбранный квартал не найдены."),true)+pagination(data);
  return title(t("Сотрудники"),t("Кадровый справочник и задачи за выбранный квартал"),hasBrands()?button(t("Добавить сотрудника"),'employee-new','','primary','add'):'')+employeePeriods()+
- panel(t("Кадровый список"),table([[t("Сотрудник"),'full_name'],t("Подразделение"),t("Категория"),t("Статус"),t("Начало назначения"),t("Действия")],items,pagination(data),true),'','',true,
+ panel(t("Кадровый список"),list,'','',true,
   filters({placeholder:t("Сотрудник, должность или табельный номер"),extra:staff()?select('is_active',t("Занятость"),[['true',t("Работают")],['false',t("Назначения завершены")]],state.filter.is_active,t("Любая занятость"),'data-filter')+
    select('include_archived',t("Архив"),[['true',t("Включая архив")]],state.filter.include_archived,t("Без архивных"),'data-filter'):''}));
 }
@@ -649,6 +720,7 @@ const monthPath=(month=state.month)=> 'months/'+enc(month)+'/';
 const quarterPath=(quarter=state.quarter)=> 'quarters/'+enc(quarter)+'/';
 const reportEmployeePath=(key,month)=>monthPath(month)+'employees/'+enc(key)+'/';
 const taskPath=(key,task,month)=>reportEmployeePath(key,month)+'tasks/'+(task?enc(task)+'/':'');
+const goalPath=(key,goal,quarter=state.taskQuarter)=>quarterPath(quarter)+'employees/'+enc(key)+'/goals/'+(goal?enc(goal)+'/':'');
 const editable=row=>row?.can_edit===true;
 function issueText(row){
  return (row.issues || []).map(item=>label(item.code || item)).join(' · ') || (row.readiness==='INCOMPLETE'?t("Проверьте вес плана и факт"):'—');
@@ -669,7 +741,8 @@ async function employeeCard(key){
   button(row.archived_at?t("Восстановить из архива"):t("В архив"),'employee-archive',JSON.stringify([key,!row.archived_at]))+
   (recordDeletion()?button(t("Удалить карточку"),'employee-delete',key,'danger'):''):'';
  show(row.full_name,'<div class="form">'+detail([[t("Табельный номер"),row.employee_key],[t("Должность"),row.position],[t("Бренд"),org(row,'brand_name')],[t("Департамент"),org(row,'department_name')],[t("Отдел"),org(row,'team_name')],[t("Категория"),label(row.category)],[t("Занятость"),row.archived_at?t("В архиве"):row.is_active?t("Работает"):t("Назначение завершено")]])+
-  historyTable+reportBlock+'<div class="buttons">'+button(t("Задачи за квартал"),'employee-quarter-tasks',JSON.stringify([key,row.id]),'primary','tasks')+management+'</div></div>',Boolean(history?.length));
+  historyTable+reportBlock+'<div class="buttons">'+button(t("Квартальные цели"),'employee-quarter-tasks',JSON.stringify([key,row.id]),'primary','tasks')+
+   button(t("Помесячные задачи квартала"),'open-quarter-months',JSON.stringify([directoryQuarter(),key,row.id]),'','tasks')+management+'</div></div>',Boolean(history?.length));
 }
 function availableDepartments(brand=''){
  const brandIDs=new Set((state.org.brands||[]).filter(live).map(row=>row.id));
@@ -752,6 +825,7 @@ async function employeeArchive(key,archive){
  },archive?t("Архивировать"):t("Восстановить"));
 }
 async function employeeDelete(key){
+ if(admin())return previewDeletion('employees',key);
  const path=employeePath(key);
  const resource=await api(path);
  form(t("Удалить карточку сотрудника"),detail([[t("Сотрудник"),resource.data.full_name],[t("Табельный номер"),key]])+
@@ -769,6 +843,25 @@ async function cancelAssignment(key,id){
 const taskPeriodRecord=month=>state.months?.find(row=>current(row)===month);
 function taskPeriods(){
  return (state.taskQuarter?quarterMonths(state.taskQuarter):[state.month]).filter(month=>month&&taskPeriodRecord(month));
+}
+const taskMode=()=>state.taskQuarter?state.taskQuarterView:'month';
+const taskModeOptions=()=>[['month',t("Месяц")],['goals',t("Квартальные цели")],...(!employee()?[['months',t("Помесячные задачи квартала")]]:[])];
+function taskPeriodSelection(){
+ const modes='<div class="segment task-period-tabs" role="group" aria-label="'+h(t("Режим задач"))+'">'+taskModeOptions().map(([mode,label])=>
+  '<button type="button" data-action="tasks-period-mode" data-value="'+mode+'" aria-pressed="'+(mode===taskMode())+'">'+h(label)+'</button>').join('')+'</div>';
+ if(!state.taskQuarter)return selection({leading:modes,status:currentMonth()?.status,version:currentMonth()?.publication_version});
+ const quarters=[...new Set([state.taskQuarter,...(state.quarters||[]).map(current),...(state.months||[]).map(row=>calendarQuarter(current(row)))].filter(Boolean))].sort().reverse();
+ return '<div class="period-row"><div class="period-controls">'+modes+
+  select('quarter',t("Квартал"),quarters.map(value=>[value,quarterName(value)]),state.taskQuarter,'','data-task-quarter')+'</div></div>';
+}
+async function switchTaskMode(mode){
+ if(mode===taskMode())return;
+ const quarter=mode==='month'?'':state.taskQuarter||calendarQuarter(state.month)||state.quarter||calendarQuarter(state.meta.today);
+ if(mode==='month'&&calendarQuarter(state.month)!==state.taskQuarter){
+  const months=taskPeriods();
+  state.month=months[months.length-1]||state.month;
+ }
+ await go(tasksRoute({quarter,quarterView:mode,employeeKey:state.taskEmployee,employeeId:state.taskEmployeeId}));
 }
 async function chooseTaskMonth(action,{includeClosed=false}={}){
  if(!state.taskQuarter)return action(state.month);
@@ -793,70 +886,332 @@ function groupTasks(items){
 function taskMetric(value,tone=''){
  return value==='—'?value:'<strong class="task-metric'+(tone?' colored-value '+tone:'')+'">'+value+'</strong>';
 }
-function taskMonthHeading(group,totals,count){
- const result=totals?.kpi_pct==null?'':'<span><span class="visually-hidden">KPI </span>'+kpiValue(totals.kpi_pct)+'</span>';
- const weights=totals?.total_weight_pct==null?'':'<span class="visually-hidden">'+h(t("Сумма весов"))+' </span>'+weightValue(totals.total_weight_pct);
- return '<tr class="task-block-summary"><td colspan="2"><h3 class="task-employee-heading">'+person(group,employee()?null:'employee-tasks')+result+'</h3></td><td>'+weights+'</td><td colspan="5" class="task-summary-count">'+count+'</td></tr>';
+function sumPercentages(values){
+ const units=values.map(percentHundredths).filter(value=>value!==null);
+ return units.length?percentFromHundredths(units.reduce((total,value)=>total+value,0n)):null;
+}
+function taskHeading(group,totals,quarter){
+ const result=totals?.kpi_pct==null?'':'<span class="visually-hidden">KPI </span>'+kpiValue(totals.kpi_pct);
+ const quarterWeight=quarter?sumPercentages((totals?.months||[]).map(month=>month?.total_weight_pct)):null;
+ const totalWeight=quarter?(quarterWeight??sumPercentages(group.items.map(row=>row.weight_pct))):totals?.total_weight_pct;
+ const weightLabel=quarter?(quarterWeight===null?t("Сумма весов показанных задач"):t("Сумма весов за квартал")):t("Сумма весов");
+ const weights=totalWeight==null?'':'<span class="visually-hidden">'+h(weightLabel)+' </span>'+weightValue(totalWeight,quarter?300:100);
+ const sum=kpiValue(sumPercentages(group.items.map(row=>row.contribution_pct)));
+ const count='<span class="cell-sub">'+h(t("Задач"))+' · '+number(group.items.length)+'</span>';
+ return '<tr class="task-block-summary"><td colspan="'+(quarter?3:2)+'"><h3 class="task-employee-heading">'+person(group,employee()?null:'employee-tasks')+
+  '</h3></td><td>'+weights+'</td>'+
+  '<td class="task-summary-contribution"><span class="visually-hidden">'+h(t("Сумма вкладов по показанным задачам"))+' </span>'+sum+'</td>'+
+  '<td colspan="2"></td><td class="task-summary-kpi">'+result+'</td><td class="task-summary-count">'+count+'</td></tr>';
+}
+function taskOverviewMetric(label,value,formatted,tone,maximum){
+ const ratio=Number(value)/maximum;
+ const fill=Number.isFinite(ratio)?Math.max(0,100*ratio):0;
+ return '<div class="task-overview-metric"><span class="task-overview-label">'+h(label)+'</span>'+
+  '<div class="task-overview-value">'+formatted+'</div>'+
+  '<div class="task-overview-scale '+tone+'" aria-hidden="true" title="'+h(t("Порог ")+'100%')+'" style="--task-meter-fill:'+fill+'%;--task-meter-target:'+(10000/maximum)+'%"><span></span></div></div>';
+}
+function taskOverview(reports,quarter){
+ const available=reports.filter(Boolean);
+ if(!available.length)return notice(t("За выбранный период нет доступного плана."));
+ const byMonth=new Map(available.map(row=>[row.month,row]));
+ const months=quarter?quarterMonths(quarter):available.map(row=>row.month);
+ const values=available.flatMap(row=>[Number(row.kpi_pct),Number(row.total_weight_pct)]).filter(Number.isFinite);
+ const maximum=Math.ceil(Math.max(120,...values)/10)*10;
+ const cards=months.map(month=>{
+  const row=byMonth.get(month);
+  const kpi=row?.kpi_pct, weight=row?.total_weight_pct;
+  const status=row?.readiness?pill(row.readiness):pill('',t("Нет данных"));
+  return '<article class="task-overview-card"><header><h3>'+h(monthName(month))+'</h3>'+status+'</header><div class="task-overview-metrics">'+
+   taskOverviewMetric('KPI',kpi,kpiValue(kpi),kpiTone(kpi),maximum)+
+   taskOverviewMetric(t("Сумма весов"),weight,weightValue(weight),weightTone(weight),maximum)+'</div></article>';
+ }).join('');
+ const trend=quarter?'<figure class="task-overview-trend"><figcaption>'+icon('trend')+h(t("Помесячный KPI"))+'</figcaption>'+
+  (available.some(row=>row.kpi_pct!=null&&row.kpi_pct!=='')?kpiChart(available,quarter,{expanded:true}):'<p>'+h(t("Нет данных"))+'</p>')+'</figure>':'';
+ return '<div class="task-overview'+(quarter?' task-overview-quarter':'')+'"><div class="task-overview-months">'+cards+'</div>'+trend+'</div>';
 }
 async function tasksView(){
+ if(taskMode()==='goals')return quarterGoalsView();
  const months=taskPeriods(), quarter=state.taskQuarter, scopedEmployee=state.taskEmployee;
  const closed=months.length>0&&months.every(month=>taskPeriodRecord(month)?.status==='LOCKED');
  const upload=!closed&&uploadAccess();
  const actions=months.length&&!employee()?(upload?button(t("Новая задача"),'task-new',scopedEmployee,'primary','add')+(!staff()?button(t("Изменить по ключу"),'task-by-key','','','edit'):''):'')+(viewAccess()?button(t("Выгрузить Excel"),'export-tasks','','','download'):''):'';
- const quarters=[...new Set([quarter,...(state.quarters||[]).map(current)].filter(Boolean))].sort().reverse();
- const switchPeriod=quarter?'<div class="period-row"><div class="period-controls">'+select('quarter',t("Квартал"),quarters.map(value=>[value,quarterName(value)]),quarter,'','data-task-quarter')+
-  button(t("К месяцу"),'tasks-month-mode','','compact','calendar')+'</div></div>':selection({status:currentMonth()?.status,version:currentMonth()?.publication_version});
- const top=title(employee()?t("Мои задачи"):quarter?t("Задачи квартала"):t("Задачи месяца"),t("План, веса и фактическое выполнение"),actions)+switchPeriod;
- const [monthlyRows,employeeMonths]=await Promise.all([
+ const top=title(employee()?t("Мои задачи"):quarter?t("Помесячные задачи квартала"):t("Задачи месяца"),t("План, веса и фактическое выполнение"),actions)+taskPeriodSelection();
+ const [monthlyRows,employeeMonths,quarterResults]=await Promise.all([
   Promise.all(months.map(month=>all('tasks/',{...reportFilters(),ordering:state.order,month,employee_key:scopedEmployee,include_employee_totals:!quarter&&!scopedEmployee?true:undefined}))),
-  scopedEmployee?Promise.all(months.map(month=>api(reportEmployeePath(scopedEmployee,month)).then(result=>result.data).catch(error=>{if([403,404].includes(error.status))return null;throw error;}))):[]
+  scopedEmployee?Promise.all(months.map(month=>api(reportEmployeePath(scopedEmployee,month)).then(result=>result.data).catch(error=>{if([403,404].includes(error.status))return null;throw error;}))):[],
+  quarter&&months.length?all('reports/quarterly/',{quarter,q:scopedEmployee}).catch(error=>{
+   if([403,404].includes(error.status))return [];
+   throw error;
+  }):[]
  ]);
+ const quarterTotals=new Map(quarterResults.map(row=>[row.employee_id,{months:row.months}]));
  const groups=groupTasks(monthlyRows.flat());
  state.page=Math.min(state.page,Math.max(1,Math.ceil(groups.length/20)));
  const selectedEmployee=employeeMonths.find(Boolean)||groups[0];
- const monthState=employeeMonths.filter(Boolean).map(row=>'<div class="detail-chips"><strong>'+h(monthName(row.month))+'</strong>'+pill(row.readiness)+
-  (quarter?('<span>'+t("Сумма весов ")+weightValue(row.total_weight_pct)+'</span><span>KPI '+kpiValue(row.kpi_pct)+'</span>'):'')+'</div>').join('');
  const manageActions=employeeMonths.some(editable)?button(t("Распределить веса"),'task-weights',scopedEmployee,'','edit'):'';
- const info=scopedEmployee?panel(selectedEmployee?.full_name||scopedEmployee,monthState||notice(t("За выбранный период нет доступного плана.")),manageActions+button(t("Все сотрудники"),'unfilter-tasks')):'';
+ const info=scopedEmployee?panel(selectedEmployee?.full_name||scopedEmployee,taskOverview(employeeMonths,quarter),
+  manageActions+button(t("Все сотрудники"),'unfilter-tasks'),selectedEmployee?.position||''):'';
  const body=groups.slice((state.page-1)*20,state.page*20).map(group=>{
   const taskRows=group.items.map(row=>{
    const canEdit=editable(row);
    const edit=button(canEdit?t("Редактировать"):t("Открыть"),'task-edit',JSON.stringify([row.employee_key,row.task_key,row.month]),'compact',canEdit?'edit':'more');
    return tr(...(quarter?[h(monthName(row.month))]:[]),'<strong>'+h(row.title)+'</strong>'+(row.description?'<small class="cell-sub">'+h(row.description)+'</small>':''),
-    orgCell(row),taskMetric(percent(row.weight_pct)),h(taskQuantity(row,'target')),h(taskQuantity(row,'fact')),
+    orgCell(row),taskMetric(percent(row.weight_pct)),taskMetric(percent(row.contribution_pct),contributionTone(row.contribution_pct,row.weight_pct)),
+    h(taskQuantity(row,'target')),h(taskQuantity(row,'fact')),
     row.completion_pct==null?pill('INCOMPLETE',t("Не рассчитано")):taskMetric(percent(row.completion_pct),completionTone(row.completion_pct)),
-    taskMetric(points(row.contribution_pct),contributionTone(row.contribution_pct,row.weight_pct)),edit);
+    edit);
   });
-  const count='<span class="cell-sub">'+h(t("Задач"))+' · '+number(group.items.length)+'</span>';
-  const heading=quarter?'<header class="task-block-head"><h3>'+person(group,'employee-tasks')+'</h3>'+count+'</header>':'';
-  const leadingRow=quarter?'':taskMonthHeading(group,scopedEmployee?employeeMonths[0]:group.totals,count);
-  return '<article class="task-block'+(quarter?'':' task-block-month')+'">'+heading+
-   table([...(quarter?[t("Месяц")]:[]),[t("Задача"),'title'],t("Подразделение"),[t("Вес"),'weight_pct'],t("План, ед."),t("Факт, ед."),t("Выполнение"),t("Вклад, п. п."),''],taskRows,'',false,leadingRow)+'</article>';
+  const totals=quarter?quarterTotals.get(group.items[0].employee_id):scopedEmployee?employeeMonths[0]:group.totals;
+  const leadingRow=taskHeading(group,totals,quarter);
+  return '<article class="task-block">'+
+   table([...(quarter?[t("Месяц")]:[]),[t("Задача"),'title'],t("Подразделение"),[t("Вес"),'weight_pct'],t("Вклад, п. п."),t("План"),t("Факт"),t("Выполнение"),''],taskRows,'',false,leadingRow)+'</article>';
  }).join('');
  return top+(closed?notice(t("Период закрыт. Задачи опубликованной версии доступны для чтения."),true):'')+info+
   panel(t("Список задач"),body?'<div class="task-blocks">'+body+'</div>'+pagination({count:groups.length},false,t("Сотрудников")):empty(t("Задачи за выбранный период не найдены."),true),'','',true,
    filters({placeholder:employee()?t("Найти задачу"):t("Задача, ФИО или табельный номер"),scope:!employee(),categories:!employee(),extra:select('missing_fact',t("Факт"),[['true',t("Без факта")],['false',t("Факт внесён")]],state.filter.missing_fact,t("Любой факт"),'data-filter')}));
 }
+function goalIssueText(row){
+ return (row.goal_issues || []).map(item=>label(item.code || item)).join(' · ');
+}
+function quarterGoalTable(goals,group){
+ const items=goals.map(row=>tr(
+  '<strong>'+h(row.title)+'</strong>'+[row.description,row.comment].filter(Boolean).map(text=>'<small class="cell-sub">'+h(text)+'</small>').join(''),
+  taskMetric(percent(row.weight_pct)),taskMetric(percent(row.contribution_pct),contributionTone(row.contribution_pct,row.weight_pct)),
+  h(taskQuantity(row,'target')),h(taskQuantity(row,'fact')),
+  row.completion_pct==null?pill('INCOMPLETE',t("Не рассчитано")):taskMetric(percent(row.completion_pct),completionTone(row.completion_pct)),
+  ...(group?[button(editable(row)?t("Редактировать"):t("Открыть"),'goal-edit',JSON.stringify([group.employee_key,row.goal_key]),'compact',editable(row)?'edit':'more')]:[])));
+ const columns=[t("Цель"),t("Вес"),t("Вклад, п. п."),t("План"),t("Факт"),t("Выполнение"),...(group?['']:[])];
+ return '<div class="quarter-goal-table">'+table(columns,items,'',false,group?goalHeading(group):'')+'</div>';
+}
+function goalHeading(group){
+ const issues=goalIssueText(group);
+ const status=group.status==='FINAL'||group.status==='LOCKED'?pill('LOCKED'):
+  group.kpi_pct!=null?pill('READY'):pill('INCOMPLETE');
+ const weight='<span class="visually-hidden">'+h(t("Сумма весов"))+' </span>'+weightValue(group.total_weight_pct);
+ const sum='<span class="visually-hidden">'+h(t("Сумма вкладов квартальных целей"))+' </span>'+
+  kpiValue(group.kpi_pct??sumPercentages(group.goals.map(row=>row.contribution_pct)));
+ const kpi='<span class="visually-hidden">'+h(t("KPI по квартальным целям"))+' </span>'+kpiValue(group.kpi_pct);
+ return '<tr class="task-block-summary"><td><h3 class="task-employee-heading">'+person(group,employee()?null:'employee')+'</h3>'+
+   (issues?'<small class="cell-sub">'+h(issues)+'</small>':'')+'</td><td>'+weight+'</td><td>'+sum+'</td>'+
+   '<td colspan="2">'+orgCell(group)+'</td><td>'+kpi+'</td><td>'+status+'</td></tr>';
+}
+const goalTargetPath=quarter=>quarterPath(quarter)+'goal-targets/';
+async function quarterGoalsView(){
+ const quarter=state.taskQuarter, key=state.taskEmployee;
+ const header=actions=>title(t("Квартальные цели"),t("KPI для квартального бонуса рассчитывается по этим целям"),actions)+taskPeriodSelection();
+ const createQuarter=periodAccess()?button(t("Создать квартал"),'add-quarter','','primary','add'):'';
+ if(!(state.quarters||[]).some(row=>current(row)===quarter)){
+  return header(createQuarter)+panel(t("Список целей"),empty(t("За выбранный квартал нет доступных целей.")));
+ }
+ const [list,target]=await Promise.all([
+  key?api(goalPath(key)).catch(error=>{if([403,404].includes(error.status))return null;throw error;}):
+   api('quarter-goals/',{query:{quarter,page:state.page,page_size:20,...reportFilters()}}),
+  uploadAccess()&&!employee()?api(goalTargetPath(quarter),{query:{q:key,page_size:1}}).catch(error=>{if([403,404].includes(error.status))return null;throw error;}):null
+ ]);
+ const groups=key?(list?.data?[list.data]:[]):rows(list?.data);
+ const selected=groups[0];
+ const canCreate=selected?.can_create&&Boolean(key)||rows(target?.data).some(row=>row.can_create===true&&(!key||row.employee_key===key));
+ const controls=(canCreate?button(t("Новая цель"),'goal-new',key,'primary','add'):'')+
+  (key?button(t("Все сотрудники"),'unfilter-tasks'):periodAccess()?button(t("Создать квартал"),'add-quarter','','','calendar'):'');
+ const blocks=groups.map(group=>{
+  const setWeights=group.can_create&&group.goals?.length;
+  const manage=setWeights?'<div class="goal-group-actions">'+button(t("Распределить веса"),'goal-weights',group.employee_key,'compact','edit')+'</div>':'';
+  if(group.goals?.length)return '<article class="task-block">'+quarterGoalTable(group.goals,group)+manage+'</article>';
+  return panel(group.full_name||group.employee_key,empty(t("За выбранный квартал нет доступных целей.")),group.can_create?button(t("Новая цель"),'goal-new',group.employee_key,'compact','add'):'');
+ }).join('');
+ const toolbar=key?'':filters({placeholder:employee()?t("Найти цель"):t("Цель, ФИО или табельный номер"),scope:!employee(),categories:!employee()});
+ const footer=!key&&blocks?pagination(list.data,false,t("Сотрудников")):'';
+ return header(controls)+panel(t("Список целей"),(blocks?'<div class="task-blocks">'+blocks+'</div>':empty(t("За выбранный квартал нет доступных целей."),!key))+footer,'','',true,toolbar);
+}
 const normalize = input => String(input ?? '').trim().replace(',','.');
-const taskQuantity = (row,kind) => row[`value_${kind}`]==null&&row[`source_${kind}`]?row[`source_${kind}`]:fractionText(row[`value_${kind}`]);
+const calculationLabels={RATIO:'Факт к плану',TOP_RANK:'Место в рейтинге',BINARY:'Да / нет'};
+const calculationLabel=type=>t(calculationLabels[type]||calculationLabels.RATIO);
+const calculationType=row=>row.calculation_type||'RATIO';
+const measurementNames=['value_target','value_fact'];
+function taskQuantity(row,kind){
+ const value=row[`value_${kind}`];
+ const type=calculationType(row);
+ if(type==='BINARY')return kind==='target'||String(value)==='1'?t("Да"):String(value)==='0'?t("Нет"):'—';
+ if(value==null||value==='')return row[`value_${kind}_text`]||row[`source_${kind}`]||'—';
+ if(type==='TOP_RANK')return (kind==='target'?t("Топ-"):t("Место "))+value;
+ return fractionText(value)+(row.value_unit==='%'?'%':row.value_unit?' '+row.value_unit:'');
+}
 const versionTag = value => `"${value}"`;
 const uploadTargets = month => all(monthPath(month)+'upload-targets/');
-const measurementInput = () => ({attr:'inputmode="decimal" maxlength="16" pattern="[0-9]{1,11}([.,][0-9]{1,4})?"',help:t("Неотрицательное число, до четырёх знаков после запятой")});
-const measurementFields = (row={}) => '<div class="columns">'+
- field(t("План, ед."),'value_target',{value:row.value_target,placeholder:'50',...measurementInput()})+
- field(t("Факт, ед."),'value_fact',{value:row.value_fact,placeholder:'60',...measurementInput()})+'</div>';
-function measureValues(target,fact,weight,legacy){
- try{
-  const value_target=normalizeTaskValue(normalize(target)), value_fact=normalizeTaskValue(normalize(fact));
-  const old=weightHundredths(legacy);
-  const isLegacy=value_target===null&&value_fact===null&&old!==null&&old>=0n;
-  const hasWeight=weight!==null&&weight>=0n;
-  const calculated=taskPerformance({value_target,value_fact,weight_pct:hasWeight?percentFromHundredths(weight):'0.00',
-   calc_mode:isLegacy?'LEGACY':'VALUES',completion_pct:isLegacy?percentFromHundredths(old):null});
-  return {completion:calculated.completion_pct,contribution:hasWeight?calculated.contribution_pct:null};
- }catch{
-  return {completion:null,contribution:null};
+function measurementInputs(type,values){
+ if(type==='BINARY')return '<div class="columns">'+
+  field(t("План"),'value_target',{value:t("Да"),readonly:true})+
+  field(t("Факт"),'value_fact',{value:values.value_fact,options:[['',t("Не внесено")],['1',t("Да")],['0',t("Нет")]]})+'</div>';
+ if(type==='TOP_RANK'){
+  const attr='inputmode="numeric" maxlength="11" pattern="[0-9]{1,11}"';
+  return '<div class="columns">'+
+   field(t("Целевое место"),'value_target',{value:values.value_target,placeholder:'10',attr,help:t("Выполнение = целевое место ÷ фактическое место × 100%.")})+
+   field(t("Фактическое место"),'value_fact',{value:values.value_fact,placeholder:'13',attr})+'</div>';
  }
+ const target='inputmode="decimal" maxlength="17" pattern="[+]?[0-9]{1,11}([.,][0-9]{1,4})?"';
+ const fact='inputmode="decimal" maxlength="17" pattern="(?:[+]|-)?[0-9]{1,11}([.,][0-9]{1,4})?"';
+ return (type==='RATIO'?field(t("Единица измерения"),'value_unit',{value:values.value_unit,placeholder:t("Например, %, шт., ₽"),attr:'maxlength="40"',
+  help:t("Для процентов введите 10 для 10%.")}):'')+'<div class="columns">'+
+  field(t("План"),'value_target',{value:values.value_target,placeholder:type?'50':'',attr:type?target:'inputmode="decimal"'})+
+  field(t("Факт"),'value_fact',{value:values.value_fact,placeholder:type?'60':'',attr:type?fact:'inputmode="decimal"',
+   help:type?t("При отрицательном факте и положительном плане выполнение составит 0%."):''})+'</div>';
+}
+function measurementFields(row={},blind=false){
+ const type=blind?'':calculationType(row);
+ const choices=Object.keys(calculationLabels).map(key=>[key,calculationLabel(key)]);
+ return field(t("Правило расчёта"),'calculation_type',{value:type,options:blind?[['',t("Сохранить текущее правило")],...choices]:choices})+
+  '<div class="measurement-fields" data-measure-fields>'+measurementInputs(type,row)+'</div>';
+}
+function normalizeMeasurements(values){
+ const type=calculationType(values);
+ try {
+  return {calculation_type:type,value_unit:normalizeTaskUnit(values.value_unit,type),
+   value_target:normalizeTaskMeasurement(type==='BINARY'?'1':normalize(values.value_target),type,'value_target'),
+   value_fact:normalizeTaskMeasurement(normalize(values.value_fact),type,'value_fact')};
+ } catch(error) {
+  throw new Error(translateMessage(error.message));
+ }
+}
+function measurementChanges(values,item){
+ const previous=normalizeMeasurements(item);
+ if(values.calculation_type!==previous.calculation_type)return values;
+ return Object.fromEntries(Object.entries(values).filter(([field,value])=>value!==previous[field]));
+}
+function watchMeasurementFields(formEl,update){
+ const fields=formEl.querySelector('[data-measure-fields]');
+ const read=()=>Object.fromEntries([...measurementNames,'value_unit'].map(name=>[name,formEl.elements[name]?.value]));
+ const drafts=new Map();
+ let shown=formEl.elements.calculation_type.value;
+ const refresh=()=>{
+  const type=formEl.elements.calculation_type.value;
+  if(type!==shown){
+   drafts.set(shown,read());
+   shown=type;
+   fields.innerHTML=measurementInputs(type,drafts.get(type)||{});
+  }
+  update?.({...read(),calculation_type:type});
+ };
+ formEl.addEventListener('input',refresh);
+ formEl.elements.calculation_type.addEventListener('change',refresh);
+ refresh();
+}
+function watchMeasurementPreview(formEl,item,totalWeight){
+ const total=formEl.querySelector('[data-weight-total]');
+ const preview=formEl.querySelector('[data-measure-preview]');
+ const existing=percentHundredths(totalWeight), previous=percentHundredths(item.weight_pct);
+ const legacyField=formEl.elements.completion_pct;
+ watchMeasurementFields(formEl,input=>{
+  const weight=percentHundredths(formEl.elements.weight_pct.value);
+  if(total)describeWeightTotal(total,weight===null||existing===null?null:existing-(previous??0n)+weight,t("Сумма весов после изменения"));
+  const legacy=Boolean(legacyField&&input.calculation_type==='RATIO'&&!normalize(input.value_target)&&!normalize(input.value_fact));
+  if(legacyField){
+   legacyField.disabled=!legacy;
+   legacyField.closest('.field').hidden=!legacy;
+  }
+  const old=legacy?percentHundredths(legacyField.value):null;
+  let values;
+  try {
+   const measurements=normalizeMeasurements(input);
+   const changes=measurementChanges(measurements,item);
+   const keepSource=item.excel_result&&weight===previous&&
+    (legacyField?old===percentHundredths(item.completion_pct):true)&&
+    !['calculation_type',...measurementNames].some(field=>Object.hasOwn(changes,field));
+   values=keepSource?item:taskPerformance({...measurements,weight_pct:weight===null||weight<0n?'0.00':percentFromHundredths(weight),
+    calc_mode:legacy?'LEGACY':'VALUES',completion_pct:old===null||old<0n?null:percentFromHundredths(old)});
+  } catch {
+   values={completion_pct:null,contribution_pct:null};
+  }
+  preview.innerHTML=detail([[t("Выполнение"),values.completion_pct,percent],[t("Вклад, п. п."),weight===null||weight<0n?null:values.contribution_pct,points]]);
+  if(values.completion_pct===null)preview.innerHTML+='<small>'+h(t(
+   input.calculation_type==='BINARY'?'Выберите «Да» или «Нет».':
+   input.calculation_type==='TOP_RANK'?'Введите целевое и фактическое место.':'Для расчёта нужен положительный план и внесённый факт.'
+  ))+'</small>';
+ });
+}
+async function goalEditor(key,goal,target,quarter=state.taskQuarter){
+ const heading=goal?t("Редактировать цель"):t("Новая цель");
+ if(!key){
+  const allowed=(await all(goalTargetPath(quarter))).filter(row=>row.can_create===true);
+  if(!allowed.length){show(heading,empty(t("Нет сотрудников, которым вы можете поставить квартальные цели.")));return;}
+  const choices=allowed.map(row=>[row.employee_key,[row.is_self?t("Себе"):'',row.full_name,row.employee_key].filter(Boolean).join(' · ')]);
+  form(t("Выберите сотрудника"),field(t("Сотрудник"),'employee_key',{required:true,options:choices,
+   value:allowed.find(row=>row.is_self)?.employee_key,placeholder:t("Выберите сотрудника")}),
+   data=>goalEditor(data.employee_key,null,allowed.find(row=>row.employee_key===data.employee_key),quarter),t("Продолжить"));
+  return;
+ }
+ const path=goalPath(key,goal,quarter);
+ const [record,group]=await Promise.all([
+  goal?api(path):target || all(goalTargetPath(quarter),{q:key}).then(list=>list.find(row=>row.employee_key===key)),
+  goal?api(goalPath(key,null,quarter)).then(result=>result.data):null
+ ]);
+ const item=goal?record?.data || {}:{};
+ const owner=group || record;
+ if(!goal&&record?.can_create!==true){show(heading,empty(t("Редактирование квартальных целей недоступно.")));return;}
+ const who=(owner?.full_name||key)+' · '+quarterName(quarter);
+ const sourceFields=[
+  ...(item.value_target_text?[[t("План из Excel"),item.value_target_text]]:[]),
+  ...(item.value_fact_text?[[t("Факт из Excel"),item.value_fact_text]]:[]),
+  ...(item.comment?[[t("Комментарий"),item.comment]]:[])
+ ];
+ if(goal&&!editable(item)){
+  show(item.title||heading,detail([[t("Сотрудник"),who],[t("Режим"),t("Только чтение")],[t("Описание"),item.description],
+   [t("Вес"),item.weight_pct,percent],[t("Правило расчёта"),calculationLabel(calculationType(item))],
+   [t("План"),taskQuantity(item,'target')],[t("Факт"),taskQuantity(item,'fact')],
+   [t("Выполнение"),item.completion_pct,completion],[t("Вклад, п. п."),item.contribution_pct,percent],
+   ...(item.comment?[[t("Комментарий"),item.comment]]:[])]));
+  return;
+ }
+ const formEl=form(heading,'<p class="cell-sub">'+h(who)+'</p>'+
+  field(t("Название"),'title',{required:true,value:item.title,attr:'maxlength="200"'})+
+  field(t("Описание"),'description',{type:'textarea',value:item.description,attr:'maxlength="4000"'})+
+  field(t("Вес, %"),'weight_pct',{required:true,value:item.weight_pct,placeholder:'20,00',attr:'inputmode="decimal" pattern="[0-9]{1,3}([.,][0-9]{1,2})?"'})+
+  measurementFields(item)+
+  (sourceFields.length?detail(sourceFields):'')+
+  (item.excel_result?notice(t("Исходный результат из Excel будет пересчитан при изменении правила, веса, плана или факта.")):'')+
+  '<div class="calculated-values" data-measure-preview aria-live="polite"></div>'+
+  (owner.total_weight_pct!=null?'<div class="notice" data-weight-total></div>':'')+
+  (item.can_remove?'<div>'+button(t("Снять цель"),'goal-remove',JSON.stringify([key,goal,quarter]),'danger compact')+'</div>':''),
+  async data=>{
+   const values={title:data.title.trim(),description:data.description.trim(),weight_pct:normalize(data.weight_pct)};
+   const measurements=normalizeMeasurements(data);
+   const body=goal?{...measurementChanges(measurements,item),...Object.fromEntries(Object.entries(values).filter(([name,value])=>name==='weight_pct'?
+    percentHundredths(value)!==percentHundredths(item[name]):value!==(item[name]??'')))}:{...values,...measurements};
+   if(!Object.keys(body).length){dialog.close();return;}
+   await api(path,{method:goal?'PATCH':'POST',etag:goal?record.etag:versionTag(record.goal_set_version),body});
+   await success(goal?t("Квартальная цель обновлена."):t("Квартальная цель добавлена."));
+  });
+ state.retryDialog=()=>goalEditor(key,goal,null,quarter);
+ watchMeasurementPreview(formEl,item,owner.total_weight_pct);
+}
+async function removeGoal(key,goal,quarter){
+ const path=goalPath(key,goal,quarter);
+ const record=await api(path);
+ if(!record.data.can_remove)throw new Error(t("Снятие квартальной цели недоступно."));
+ form(t("Снять цель"),notice(t("Цель «")+record.data.title+t("» перестанет участвовать в расчёте квартального KPI."),true),async()=>{
+  await api(path,{method:'DELETE',etag:record.etag});
+  await success(t("Квартальная цель снята."));
+ },t("Снять цель"));
+ state.retryDialog=()=>removeGoal(key,goal,quarter);
+}
+async function editGoalWeights(key,quarter=state.taskQuarter){
+ const path=goalPath(key,null,quarter);
+ const {data,etag}=await api(path);
+ if(!data.can_create||!data.goals?.length)throw new Error(t("Распределение весов недоступно."));
+ const element=form(t("Распределить веса"),data.goals.map(row=>
+  field(row.title,row.goal_key,{required:true,value:row.weight_pct,attr:'inputmode="decimal"'})).join('')+
+  '<div class="notice" data-weight-total></div>',async values=>{
+  const weights=data.goals.map(row=>({goal_key:row.goal_key,weight_pct:normalize(values[row.goal_key])}));
+  await api(path,{method:'PATCH',etag,body:{weights}});
+  await success(t("Веса квартальных целей сохранены."));
+ });
+ state.retryDialog=()=>editGoalWeights(key,quarter);
+ const total=element.querySelector('[data-weight-total]');
+ const update=()=>{
+  const weights=data.goals.map(row=>percentHundredths(element.elements[row.goal_key].value));
+  describeWeightTotal(total,weights.includes(null)?null:weights.reduce((sum,weight)=>sum+weight,0n),t("Сумма весов"));
+ };
+ element.addEventListener('input',update);
+ update();
 }
 async function taskEditor(key,task,target,month=state.month){
  if(employee()&&!task)return;
@@ -877,13 +1232,15 @@ async function taskEditor(key,task,target,month=state.month){
  if(!data){show(t("Задачи сотрудника"),empty(t("Редактирование задач сотрудника в этом месяце недоступно.")));return;}
  const item=record?.data || {};
  if(!editable(task?item:targetRow)){
-  show(item.title || t("Задачи сотрудника"),detail([[t("Сотрудник"),data.full_name || key],[t("Месяц"),monthName(month)],[t("Режим"),t("Только чтение")],[t("Описание"),item.description],[t("Вес"),percent(item.weight_pct)],[t("План, ед."),taskQuantity(item,'target')],[t("Факт, ед."),taskQuantity(item,'fact')],[t("Выполнение"),completion(item.completion_pct)],[t("Вклад, п. п."),points(item.contribution_pct)]]));
+  show(item.title || t("Задачи сотрудника"),detail([[t("Сотрудник"),data.full_name || key],[t("Месяц"),monthName(month)],[t("Режим"),t("Только чтение")],[t("Описание"),item.description],[t("Вес"),percent(item.weight_pct)],
+   [t("Правило расчёта"),calculationLabel(calculationType(item))],[t("План"),taskQuantity(item,'target')],[t("Факт"),taskQuantity(item,'fact')],
+   [t("Выполнение"),completion(item.completion_pct)],[t("Вклад, п. п."),points(item.contribution_pct)]]));
   return;
  }
- const legacy=Boolean(task&&item.value_target==null&&item.value_fact==null&&item.calc_mode!=='VALUES');
+ const legacy=Boolean(task&&calculationType(item)==='RATIO'&&item.value_target==null&&item.value_fact==null&&item.calc_mode!=='VALUES');
  const formEl=form(task?t("Редактировать задачу"):t("Новая задача"),
   '<p class="cell-sub">'+h((data.full_name||key)+' · '+monthName(month))+'</p>'+
-  (item.excel_result?notice(t("Выполнение и вклад перенесены из Excel. Если изменить вес, план или факт, результат задачи будет пересчитан."))+
+  (item.excel_result?notice(t("Исходный результат из Excel будет пересчитан при изменении правила, веса, плана или факта."))+
    detail([[t("План из Excel"),taskQuantity(item,'target')],[t("Факт из Excel"),taskQuantity(item,'fact')],[t("Выполнение"),completion(item.completion_pct)],[t("Вклад, п. п."),points(item.contribution_pct)]]):'')+
   field(t("Название"),'title',{required:true,value:item.title,attr:'maxlength="200"'})+
   field(t("Описание"),'description',{type:'textarea',value:item.description,attr:'maxlength="4000"'})+
@@ -893,26 +1250,15 @@ async function taskEditor(key,task,target,month=state.month){
   '<div class="calculated-values" data-measure-preview aria-live="polite"></div>'+
   (visible?'<div class="notice" data-weight-total></div>':'')+(task&&!employee()?'<div>'+button(t("Снять задачу"),'task-remove',JSON.stringify([key,task,month]),'danger compact')+'</div>':''),
   async changed=>{
-   const value_target=normalizeTaskValue(normalize(changed.value_target));
-   const value_fact=normalizeTaskValue(normalize(changed.value_fact));
-   const result=legacy&&value_target===null&&value_fact===null?{completion_pct:normalize(changed.completion_pct)||null}:{value_target,value_fact};
+   const measurements=normalizeMeasurements(changed);
+   const result=task?measurementChanges(measurements,item):measurements;
+   if(legacy&&Object.hasOwn(changed,'completion_pct'))result.completion_pct=normalize(changed.completion_pct)||null;
    const body={title:changed.title,description:changed.description,weight_pct:normalize(changed.weight_pct),...result};
    await api(taskPath(key,task,month),{method:task?'PATCH':'POST',etag:record?.etag || (targetRow?versionTag(targetRow.period_employee_version):visible?.etag),body});
    await success(task?t("Задача обновлена."):t("Задача добавлена."));
   });
  state.retryDialog=()=>taskEditor(key,task,undefined,month);
- const total=formEl.querySelector('[data-weight-total]');
- const preview=formEl.querySelector('[data-measure-preview]');
- const existing=weightHundredths(data.total_weight_pct), previous=weightHundredths(item.weight_pct)||0n;
- const update=()=>{
-  const weight=weightHundredths(formEl.elements.weight_pct.value);
-  if(total)describeWeightTotal(total,weight===null||existing===null?null:existing-previous+weight,t("Сумма весов после изменения"));
-  const {completion,contribution}=measureValues(formEl.elements.value_target.value,formEl.elements.value_fact.value,weight,formEl.elements.completion_pct?.value);
-  preview.innerHTML=detail([[t("Выполнение"),percent(completion)],[t("Вклад, п. п."),points(contribution)]]);
-  if(completion===null)preview.innerHTML+=("<small>"+t("Для расчёта нужен положительный план и внесённый факт.")+"</small>");
- };
- formEl.addEventListener('input',update);
- update();
+ watchMeasurementPreview(formEl,item,data.total_weight_pct);
 }
 function taskByKey(month=state.month){
  const work=form(t("Задача по ключу"),
@@ -921,8 +1267,8 @@ function taskByKey(month=state.month){
   field(t("Версия строки"),'row_version',{required:true,attr:'inputmode="numeric" pattern="[1-9][0-9]*"',help:t("Ключ и версия строки указаны в Excel-файле задач.")})+
   '<div class="form" data-blind-fields>'+field(t("Название"),'title',{attr:'maxlength="200"'})+
   field(t("Описание"),'description',{type:'textarea',attr:'maxlength="4000"'})+
-  field(t("Вес, %"),'weight_pct',{attr:'inputmode="decimal"'})+measurementFields()+
-  ("<label class=\"inline\"><input type=\"checkbox\" name=\"clear_measurements\">"+t(" Очистить план и факт")+"</label><small class=\"cell-sub\">"+t("Пустые поля сохранят текущие значения.")+"</small></div>"),async values=>{
+  field(t("Вес, %"),'weight_pct',{attr:'inputmode="decimal"'})+measurementFields({},true)+
+  ("<label class=\"inline\"><input type=\"checkbox\" name=\"clear_measurements\">"+t(" Очистить план и факт")+"</label><small class=\"cell-sub\">"+t("Укажите только поля, которые хотите изменить. Для нового правила введите план и факт заново.")+"</small></div>"),async values=>{
    const path=taskPath(values.employee_key.trim(),values.task_key.trim(),month);
    const etag=versionTag(values.row_version);
    if(values.operation==='delete'){
@@ -931,14 +1277,19 @@ function taskByKey(month=state.month){
     },t("Снять задачу"));
     return;
    }
-   const permitted=['title','description','weight_pct','value_target','value_fact'];
-   const body=Object.fromEntries(permitted.map(name=>[name,['title','description'].includes(name)?values[name].trim():normalize(values[name])]).filter(([,value])=>value!==''));
-   for(const name of ['value_target','value_fact'])if(Object.hasOwn(body,name))body[name]=normalizeTaskValue(body[name]);
-   if(values.clear_measurements){body.value_target=null;body.value_fact=null;}
+   const body=Object.fromEntries(Object.entries({
+    title:values.title.trim(),description:values.description.trim(),weight_pct:normalize(values.weight_pct)
+   }).filter(([,value])=>value));
+   const measurements=values.calculation_type?normalizeMeasurements(values):{};
+   if(values.calculation_type)body.calculation_type=values.calculation_type;
+   if(measurements.value_unit)body.value_unit=measurements.value_unit;
+   for(const name of measurementNames)if(normalize(values[name]))body[name]=values.calculation_type?measurements[name]:normalize(values[name]);
+   if(values.clear_measurements){body.value_target=values.calculation_type==='BINARY'?'1':null;body.value_fact=null;}
    if(!Object.keys(body).length)throw new Error(t("Введите хотя бы одно изменяемое значение."));
    await api(path,{method:'PATCH',etag,body});await success(t("Задача обновлена."));
  });
  work.elements.operation.addEventListener('change',()=>{work.querySelector('[data-blind-fields]').hidden=work.elements.operation.value==='delete';});
+ watchMeasurementFields(work);
  state.retryDialog=()=>taskByKey(month);
 }
 async function removeTask(key,task,month=state.month){
@@ -963,7 +1314,7 @@ async function editWeights(key,month=state.month){
  state.retryDialog=()=>editWeights(key,month);
  const total=element.querySelector('[data-weight-total]');
  const update=()=>{
-  const weights=tasks.map(row=>weightHundredths(element.elements[row.task_key].value));
+  const weights=tasks.map(row=>percentHundredths(element.elements[row.task_key].value));
   describeWeightTotal(total,weights.includes(null)?null:weights.reduce((sum,weight)=>sum+weight,0n),t("Сумма весов"));
  };
  element.addEventListener('input',update);update();
@@ -1022,7 +1373,10 @@ async function reportDetail(key){
   row=(await all('reports/'+(monthly?'monthly/':'quarterly/'),{[state.kind]:id,...historyScope(),q:key})).find(item=>item.employee_key===key);
  }
  if(!row){show(t("Результат сотрудника"),empty());return;}
- const taskColumns=[t("Задача"),t("Вес"),t("План, ед."),t("Факт, ед."),t("Выполнение"),t("Вклад, п. п.")];
+ const fromGoals=row.calculation_source==='QUARTER_GOALS';
+ const formula=monthly?t("Сумма вкладов задач"):fromGoals?t("Сумма вкладов квартальных целей"):
+  row.excel_result?t("Исходный расчёт Excel"):t("Сумма KPI по трём месяцам ÷ 3");
+ const taskColumns=[t("Задача"),t("Вес"),t("План"),t("Факт"),t("Выполнение"),t("Вклад, п. п.")];
  const monthTasks=source=>(source.tasks||[]).map(item=>tr(h(item.title),percent(item.weight_pct),h(taskQuantity(item,'target')),h(taskQuantity(item,'fact')),completion(item.completion_pct),points(item.contribution_pct)));
  const monthBreakdown=(row.months||[]).map(item=>tr(h(monthName(item.month)),pill(item.state),item.org?orgCell(item):'—',kpiValue(item.state==='OUT_OF_EMPLOYMENT'?null:item.kpi_pct),
   bonusValue(item.state==='OUT_OF_EMPLOYMENT'?null:item.bonus_pct),h(item.publication_version || '—')));
@@ -1031,13 +1385,16 @@ async function reportDetail(key){
  const tasks=monthTasks(row);
  show(row.full_name,'<div class="form">'+detail([[t("Табельный номер"),row.employee_key],[t("Должность"),row.position],[t("Подразделение"),[org(row,'brand_name'),org(row,'department_name'),org(row,'team_name')].filter(Boolean).join(' / ')],
   [t("Результат"),['LOCKED','FINAL'].includes(row.status)?t("Итоговый"):t("Предварительный")],
-  ['KPI',row.kpi_pct,value=>monthly?kpiValue(value):'<div class="quarter-kpi">'+kpiValue(value)+kpiChart(row.months)+chartLegend()+'</div>'],[t("Базовая ставка"),row.bonus_rate_pct,bonusValue],
-  ...(monthly?[[t("Премия"),row.bonus_pct,bonusValue]]:[[t("Начисленный бонус"),row.accrued_bonus_pct,bonusValue],[t("Коэффициент"),row.coefficient_pct,coefficientValue],[t("Итоговый бонус"),row.final_bonus_pct,bonusValue]]),[t("Формула"),monthly?t("Сумма вкладов задач"):t("Сумма KPI по трём месяцам ÷ 3")],
-  ...(monthly?[[t("Сумма весов"),row.total_weight_pct,weightValue],[t("Готовность"),issueText(row)]]:[])])+
+  [monthly?'KPI':fromGoals?t("KPI по квартальным целям"):t("KPI за квартал"),row.kpi_pct,kpiValue],[t("Базовая ставка"),row.bonus_rate_pct,bonusValue],
+  ...(monthly?[[t("Премия"),row.bonus_pct,bonusValue]]:[[t("Начисленный бонус"),row.accrued_bonus_pct,bonusValue],[t("Коэффициент"),row.coefficient_pct,coefficientValue],[t("Итоговый бонус"),row.final_bonus_pct,bonusValue]]),[t("Формула"),formula],
+  ...(monthly||fromGoals?[[t("Сумма весов"),row.total_weight_pct,weightValue],[t("Готовность"),monthly?issueText(row):goalIssueText(row)||t("Готово")]]:[])])+
   (row.excel_result?notice(t("В отчёте показаны исходные проценты Excel.")):'')+
-  (monthBreakdown.length?table([t("Месяц"),t("Состояние"),t("Подразделение"),'KPI',t("Премия"),t("Версия")],monthBreakdown)+drilldown:'')+
+  (fromGoals?'<section class="form"><h3>'+h(t("Квартальные цели"))+'</h3>'+quarterGoalTable(row.goals||[])+'</section>':'')+
+  (monthBreakdown.length?'<section class="form"><h3>'+h(t("Помесячный KPI"))+'</h3><div class="quarter-kpi">'+kpiChart(row.months)+chartLegend()+'</div>'+
+    table([t("Месяц"),t("Состояние"),t("Подразделение"),'KPI',t("Премия"),t("Версия")],monthBreakdown)+drilldown+'</section>':'')+
   (tasks.length?table(taskColumns,tasks):'')+
-  (monthly&&!state.version?'<div class="buttons">'+button(t("Открыть задачи"),'employee-tasks',key,'primary','tasks')+'</div>':'')+'</div>',true);
+  (!state.version?'<div class="buttons">'+(monthly?button(t("Открыть задачи"),'employee-tasks',key,'primary','tasks'):
+   button(t("Открыть квартальные цели"),'open-quarter-goals',JSON.stringify([row.quarter||state.quarter,key,row.employee_id||'']),'primary','tasks'))+'</div>':'')+'</div>',true);
 }
 const publicationsPath=()=>((state.view==='periods'?state.periodKind:state.kind)==='quarter'?quarterPath():monthPath())+'publications/';
 function releaseRows(items,openReports,brandId){
@@ -1046,7 +1403,8 @@ function releaseRows(items,openReports,brandId){
   openReports?button(t("Открыть"),'release',JSON.stringify([brandId,row.publication_version ?? row.version]),'compact','more'):''));
 }
 async function historyDialog(brandId=state.historyBrand||state.filter.brand_id||state.periodBrand){
- const brands=options('brands');
+ state.archivedBrands=admin()?await all('reports/archived-brands/'):[];
+ const brands=[...options('brands'),...state.archivedBrands.map(row=>[row.id,unitName(row)+' · '+t("Удалённый бренд")])];
  if(!brands.length)return;
  if(!brands.some(([id])=>id===brandId))brandId=brands[0][0];
  const items=await all(publicationsPath(),{brand_id:brandId});
@@ -1063,11 +1421,13 @@ const periodSelection = (data={}) => selection({switchKind:true,kind:state.perio
 const publicationHeaders = () => [t("Версия"),t("Опубликовано"),t("Состояние"),t("Согласование"),t("Дата"),''];
 const approvalButton = () => button(t("Выгрузить на согласование"),'approval-export','','','download');
 async function periodsView(){
- const header=title(t("Закрытие периодов"),t("Проверка готовности и публикация результатов по брендам"),periodAccess()?button(t("Создать месяц"),'add-period','','','add'):'');
+ const quarterly=state.periodKind==='quarter';
+ const header=title(t("Закрытие периодов"),t("Проверка готовности и публикация результатов по брендам"),periodAccess()?
+  quarterly?button(t("Создать квартал"),'add-quarter','','','add'):button(t("Создать месяц"),'add-period','','','add'):'');
  const brand_id=state.periodBrand;
  if(!brand_id)return header+panel(t("Календарь"),empty(t("Бренды для закрытия не назначены.")));
- if(!state[state.periodKind])return header+periodSelection()+panel(t("Календарь"),empty(t("Чтобы начать, создайте месяц.")));
- if(state.periodKind==='quarter')return header+await quarterPeriodsView(brand_id);
+ if(!state[state.periodKind])return header+periodSelection()+panel(t("Календарь"),empty(quarterly?t("Чтобы начать, создайте квартал."):t("Чтобы начать, создайте месяц.")));
+ if(quarterly)return header+await quarterPeriodsView(brand_id);
  const [ready,releases,jobs]=await Promise.all([api(monthPath()+'readiness/',{query:query({brand_id})}),all(publicationsPath(),{brand_id}),all('workbooks/jobs/').catch(()=>[])]);
  const data=ready.data;
  const saved=jobs.filter(job=>job.approval && job.source_etag && job.month===state.month && job.brand_id===brand_id && job.status==='COMPLETED');
@@ -1101,10 +1461,13 @@ async function quarterPeriodsView(brand_id){
  const action=approvalButton()+(closed?button(t("Открыть повторно"),'quarter-reopen','','','lock'):
   data.can_close?button(t("Закрыть квартал"),'quarter-lock','','primary','lock'):'');
  const message=closed?t("Квартальный отчёт опубликован."):data.can_close?t("Согласуйте квартальный отчёт и подтвердите закрытие."):
-  t("Квартал можно закрыть после закрытия всех месяцев, от которых он зависит.");
- const months=data.months.map(row=>tr(h(monthName(row.month)),pill(row.status,row.status==='NOT_CREATED'?t("Не создан"):undefined),h(row.publication_version??'—')));
+  t("Для закрытия квартала сумма весов целей каждого сотрудника должна составлять 100%, а по каждой цели нужен факт.");
+ const months=(data.months||[]).map(row=>tr(h(monthName(row.month)),pill(row.status,row.status==='NOT_CREATED'?t("Не создан"):undefined),h(row.publication_version??'—')));
+ const blockers=(data.blockers||[]).map(row=>tr(person(row,null),weightValue(row.total_weight_pct),h(goalIssueText(row)),
+  button(t("К целям"),'open-quarter-goals',JSON.stringify([state.quarter,row.employee_key,row.employee_id||'']),'compact','more')));
  return periodSelection(data)+panel(t("Согласование и публикация"),notice(message,!closed&&!data.can_close),action)+
-  panel(t("Месяцы квартала"),table([t("Месяц"),t("Состояние"),t("Версия")],months),'','',true)+
+  (blockers.length?panel(t("Что исправить"),table([t("Сотрудник"),t("Сумма весов"),t("Причина"),''],blockers),'','',true):'')+
+  (months.length?panel(t("Месяцы квартала"),table([t("Месяц"),t("Состояние"),t("Версия")],months),'',t("Месяцы закрываются отдельно."),true):'')+
   panel(t("История публикаций"),table(publicationHeaders(),releaseRows(releases,false)),'','',true);
 }
 function addPeriod(){
@@ -1112,18 +1475,35 @@ function addPeriod(){
   await api('months/',{method:'POST',body:data});state.month=data.month;await success(t("Открытый месяц создан."),true);
  },t("Создать месяц"));
 }
+function addQuarter(){
+ const initial=state.view==='tasks'?state.taskQuarter:state.quarter;
+ const [year,part]=(initial||calendarQuarter(state.meta.today)).split('-Q');
+ form(t("Создать квартал"),'<div class="columns">'+
+  field(t("Год"),'year',{required:true,value:year,attr:'inputmode="numeric" maxlength="4" pattern="[0-9]{4}"'})+
+  field(t("Квартал"),'part',{required:true,value:part,options:['1','2','3','4'].map(value=>[value,value])})+'</div>',
+  async data=>{
+   const quarter=data.year+'-Q'+data.part;
+   await api('quarters/',{method:'POST',body:{quarter}});
+   state.quarter=quarter;
+   if(state.view==='tasks'){
+    dialog.close();flash(t("Квартал создан."));await context();await go(tasksRoute({quarter}));
+   }else await success(t("Квартал создан."),true);
+  },t("Создать квартал"));
+}
 function approvalExport(){
- const kinds=['month','quarter'].filter(kind=>periodOptions(kind).length);
  const fromPeriods=state.view==='periods';
  const currentKind=fromPeriods?state.periodKind:state.kind;
  const history=!fromPeriods&&state.version?{kind:currentKind,period:state[currentKind],brand:state.historyBrand,version:Number(state.version)}:null;
+ const archived=history&&state.archivedBrands.find(row=>row.id===history.brand);
+ const choices=kind=>archived?periodOptions(kind).filter(([id])=>id===history.period):periodOptions(kind);
+ const kinds=(archived?[currentKind]:['month','quarter']).filter(kind=>choices(kind).length);
  const initialKind=kinds.includes(currentKind)?currentKind:kinds[0];
- const brands=options('brands');
+ const brands=archived?[[archived.id,unitName(archived)]]:options('brands');
  if(!initialKind||!brands.length)return;
  const selectedBrand=history?.brand||(fromPeriods?state.periodBrand:state.filter.brand_id)||brands[0][0];
- const selectionFor=kind=>state[kind]||periodOptions(kind)[0]?.[0];
+ const selectionFor=kind=>state[kind]||choices(kind)[0]?.[0];
  const element=form(t("Выгрузить на согласование"),field(t("Тип периода"),'kind',{required:true,options:kinds.map(kind=>[kind,periodLabel(kind)]),value:initialKind})+
-  field(t("Период"),'period_id',{required:true,options:periodOptions(initialKind),value:selectionFor(initialKind)})+
+  field(t("Период"),'period_id',{required:true,options:choices(initialKind),value:selectionFor(initialKind)})+
   field(t("Бренд"),'brand_id',{required:true,options:brands,value:selectedBrand}),async ({kind,period_id,brand_id})=>{
    const body={kind:'summary',approval:true,[kind]:period_id,brand_id};
    if(kind===history?.kind&&period_id===history.period&&brand_id===history.brand)body.publication_version=history.version;
@@ -1141,7 +1521,7 @@ function approvalExport(){
   },t("Сформировать Excel"));
  element.elements.kind.addEventListener('change',event=>{
   const kind=event.target.value;
-  element.elements.period_id.innerHTML=opts(periodOptions(kind),selectionFor(kind));
+  element.elements.period_id.innerHTML=opts(choices(kind),selectionFor(kind));
  });
 }
 async function lockPeriod(){
@@ -1201,7 +1581,7 @@ function bindExcel(){
  bind(importForm,async (data,element)=>{
   state.inputKind=data.kind;
   const body=new FormData(element);
-  body.set('schema_version','1.1');
+  body.set('schema_version','1.2');
   const {data:job}=await api('workbooks/imports/',{method:'POST',body,idempotency:idempotency()});
   state.workbook=job.id;state.rowPage=1;await render();
  });
@@ -1218,17 +1598,18 @@ async function workbookPreview(id){
  try {
   const {data}=await api('workbooks/imports/'+enc(id)+'/rows/',{query:{page:state.rowPage,page_size:20}});
   const tasks=job.kind==='TASK_IMPORT';
-  const taskColumns=[t("Вес"),t("План, ед."),t("Факт, ед."),t("Выполнение"),t("Вклад, п. п."),t("Сумма весов")];
+  const taskColumns=[t("Вес"),t("План"),t("Факт"),t("Выполнение"),t("Вклад, п. п."),t("Сумма весов")];
   body+=table([t("Лист"),t("Строка"),t("Действие"),t("Распознанные данные"),...(tasks?taskColumns:[]),t("Ошибки и предупреждения")],rows(data).map(row=>{
    const fields=row.fields || {};
    const calculated=row.calculated || {};
    const identity=[fields.employee_key,fields.full_name || fields.title,fields.position,fields.month].filter(Boolean).join(' · ');
    const location=[fields.brand_code,fields.department_code,fields.team_code].filter(Boolean).join(' / ');
    const metadata=tasks?[fields.task_key,fields.row_version&&`${t("версия ")}${fields.row_version}`]:[fields.category,fields.effective_from,fields.effective_to];
-   const supporting=[location,metadata.filter(Boolean).join(' · ')].filter(Boolean).map(value=>'<small class="cell-sub">'+h(value)+'</small>').join('');
+   const rule=tasks&&Object.hasOwn(calculationLabels,fields.calculation_type)?calculationLabel(fields.calculation_type):'';
+   const supporting=[location,metadata.filter(Boolean).join(' · '),rule].filter(Boolean).map(value=>'<small class="cell-sub">'+h(value)+'</small>').join('');
    const messages=[...(row.errors||[]),...(row.warnings||[])].map(message=>'<div><strong>'+h(message.field || message.code)+'</strong> '+h(translateMessage(message.message) || label(message.code))+'<small class="cell-sub">'+h(message.code)+'</small></div>').join('');
    return tr(h(row.sheet),h(row.row_no),pill(row.action)+(row.ready?("<small class=\"cell-sub\">"+t("Готова к загрузке")+"</small>"):''),h(identity||'—')+supporting,
-    ...(tasks?[percent(fields.weight_pct),h(fractionText(fields.value_target)),h(fractionText(fields.value_fact)),percent(calculated.completion_pct),points(calculated.contribution_pct),weightValue(calculated.total_weight_pct??row.total_weight_pct)]:[]),messages||'—');
+    ...(tasks?[percent(fields.weight_pct),h(taskQuantity(fields,'target')),h(taskQuantity(fields,'fact')),percent(calculated.completion_pct),points(calculated.contribution_pct),weightValue(calculated.total_weight_pct??row.total_weight_pct)]:[]),messages||'—');
   }),pagination(data,true));
  } catch(error){
   body+='<div class="panel-body"><div class="error-box">'+eText(error)+'</div></div>';
@@ -1246,26 +1627,64 @@ async function commitImport(){
  },t("Подтвердить импорт"));
 }
 const unitLabels={brands:'Бренд',departments:'Департамент',teams:'Отдел'};
+const unitIcons={brands:'grid',departments:'org',teams:'users'};
 const unitPath=(kind,id='')=>'org/'+kind+'/'+(id?enc(id)+'/':'');
-function orgView(){
+async function orgView(){
  const activeOnly=state.orgActive===true;
- const archiveFilter=state.org.brands.filter(row=>!activeOnly||live(row));
+ const tree=state.orgMode==='tree';
+ const brands=state.org.brands.filter(row=>!activeOnly||live(row));
+ const employeesByTeam=new Map();
+ if(brands.length){
+  for(const row of await all('employees/')){
+   const team=row.assignment?.team_id;
+   if(!row.is_active||!team)continue;
+   if(!employeesByTeam.has(team))employeesByTeam.set(team,[]);
+   employeesByTeam.get(team).push(row);
+  }
+ }
  const children=(unit,kind)=>{
   const type=kind==='brands'?'departments':'teams';
   const fk=kind==='brands'?'brand_id':'department_id';
   return kind==='teams'?[]:state.org[type].filter(row=>row[fk]===unit.id&&(!activeOnly||live(row)));
  };
  const node=(row,kind)=>{
-  const descendants=children(row,kind);
-  return '<li><div class="inline"><div><strong>'+h(row.name)+'</strong> <small class="cell-sub">'+h(row.code)+'</small></div><div class="row-actions">'+
-   (row.archived_at?pill('INACTIVE',t("Архив")):'')+button(t("Изменить"),'unit-edit',JSON.stringify([kind,row.id]),'compact','edit')+
-   (recordDeletion()&&kind!=='brands'?button(t("Удалить"),'unit-delete',JSON.stringify([kind,row.id]),'compact danger'):'')+'</div></div>'+
-   (descendants.length?'<ul>'+descendants.map(child=>node(child,kind==='brands'?'departments':'teams')).join('')+'</ul>':'')+'</li>';
+  const descendants=children(row,kind).map(child=>node(child,kind==='brands'?'departments':'teams'));
+  const list=descendants.map(child=>child.html).join('');
+  const archived=row.archived_at?pill('INACTIVE',t("Архив")):'';
+  const key=JSON.stringify([kind,row.id]);
+  const actions=button(t("Изменить"),'unit-edit',key,'compact','edit')+
+   (admin()||recordDeletion()&&kind!=='brands'?button(t("Удалить"),'unit-delete',key,'compact danger'):'');
+  const people=kind==='teams'?employeesByTeam.get(row.id)||[]:[];
+  const count=people.length+descendants.reduce((sum,child)=>sum+child.count,0);
+  const branch=(tree?'tree':'list')+':'+kind+':'+row.id;
+  const open=state.orgExpanded.get(branch)??(tree&&kind!=='teams');
+  const start='<li><details class="org-branch org-branch-'+kind+'" data-org-branch="'+h(branch)+'"'+(open?' open':'')+'>';
+  const entries=kind==='teams'?people.map(personRow=>'<li class="org-member">'+person(personRow,'employee')+'</li>').join(''):list;
+  const details=h(t(unitLabels[kind])+' · '+row.code);
+  const countLabel=h(t("Сотрудников"))+' · '+number(count);
+  const controls='<div class="row-actions org-branch-actions">'+actions+'</div>';
+  const emptyBranch='<p class="org-branch-empty">'+h(t(kind==='teams'?'В отделе нет сотрудников.':'Нет дочерних подразделений.'))+'</p>';
+  if(!tree){
+   const content=entries?'<ul class="org-list-children">'+entries+'</ul>':emptyBranch;
+   return {count,html:start+'<summary>'+icon('more')+'<span class="org-branch-symbol">'+icon(unitIcons[kind])+
+    '</span><span class="org-branch-name"><strong>'+h(row.name)+'</strong><small class="cell-sub">'+details+'</small></span>'+
+    archived+'<span class="org-branch-count">'+countLabel+'</span></summary>'+
+    '<div class="org-branch-body">'+controls+content+'</div></details></li>'};
+  }
+  const diagram=kind==='brands'&&Boolean(entries);
+  const contents=entries?(diagram?'<ul class="org-diagram-departments" style="--org-department-count:'+descendants.length+'">':
+   '<ul class="org-diagram-children">')+entries+'</ul>':emptyBranch;
+  const content=diagram?'<div class="org-diagram-scroll" tabindex="0" role="region" aria-label="'+h(t("Подразделения")+' · '+row.name)+'">'+contents+'</div>':contents;
+  return {count,html:start+'<summary title="'+details+'"><span class="org-branch-name"><strong>'+h(row.name)+'</strong>'+
+   '<small class="org-branch-count">'+countLabel+'</small>'+archived+'</span>'+icon('more')+'</summary>'+
+   '<div class="org-branch-body'+(diagram?' org-brand-diagram':'')+'">'+content+controls+'</div></details></li>'};
  };
+ const modes='<div class="segment" role="group" aria-label="'+h(t("Вид оргструктуры"))+'">'+[['list',t("Список")],['tree',t("Дерево")]].map(([mode,label])=>
+  '<button type="button" data-action="org-mode" data-value="'+mode+'" aria-pressed="'+(state.orgMode===mode)+'">'+h(label)+'</button>').join('')+'</div>';
+ const body=brands.length?'<ul class="'+(tree?'org-hierarchy':'org-list-hierarchy')+'">'+brands.map(row=>node(row,'brands').html).join('')+'</ul>':empty();
  return title(t("Оргструктура"),t("Бренды, департаменты и отделы"),
   (admin()?button(t("Бренд"),'unit-new','brands','','add'):'')+(hasBrands()?button(t("Департамент"),'unit-new','departments','','add')+button(t("Отдел"),'unit-new','teams','primary','add'):''))+
-  panel(t("Дерево подразделений"),'<ul class="org-tree">'+archiveFilter.map(row=>node(row,'brands')).join('')+'</ul>',
-   button(activeOnly?t("Показать архив"):t("Скрыть архив"),'toggle-org'));
+  panel(t(tree?"Дерево подразделений":"Подразделения"),body,modes+button(activeOnly?t("Показать архив"):t("Скрыть архив"),'toggle-org'));
 }
 async function unitForm(kind,id){
  const current=id?await api(unitPath(kind,id)):null;
@@ -1288,12 +1707,51 @@ async function unitForm(kind,id){
  state.retryDialog=()=>unitForm(kind,id);
 }
 async function unitDelete(kind,id){
+ if(admin())return previewDeletion(kind,id);
  const path=unitPath(kind,id);
  const resource=await api(path);
  form(t("Удалить подразделение"),detail([[t("Название"),resource.data.name],[t("Код"),resource.data.code]])+
   notice(t("Удаление необратимо. Подразделение со связанными данными можно архивировать."),true),async()=>{
    await api(path,{method:'DELETE',etag:resource.etag});await success(t("Подразделение удалено."),true);
   },t("Удалить"));
+}
+const deletionCountLabels={tasks:'Задачи',quarter_goals:'Квартальные цели',assignments:'Назначения',active_assignments:'Действующие и будущие назначения',
+ historical_assignments:'Исторические назначения',employees:'Сотрудники',teams:'Отделы',departments:'Департаменты',
+ accounts:'Затронутые учётные записи',access_grants:'Затронутые права доступа',published_results:'Записи в опубликованных отчётах',
+ workbook_jobs:'Затронутые операции Excel',period_rows:'Записи учёта по периодам',coefficients:'Квартальные коэффициенты',baselines:'Исходные расчёты Excel',
+ open_work:'Данные в открытых периодах'};
+async function previewDeletion(kind,id){
+ const path='deletions/'+enc(kind)+'/'+enc(id)+'/';
+ const {data:preview,etag}=await api(path);
+ const employee=kind==='employees';
+ const heading=employee?t("Удалить сотрудника и задачи"):t("Удалить подразделение из рабочей базы");
+ const monthTasks=(preview.tasks_by_month||[]).map(row=>tr(h(monthName(row.month)),h(number(row.count))));
+ const facts=detail([[employee?t("Сотрудник"):t("Подразделение"),preview.name],
+  [employee?t("Табельный номер"):t("Код"),preview.code||id],
+  ...Object.entries(preview.counts||{}).filter(([key,count])=>Object.hasOwn(deletionCountLabels,key)&&(count>0||employee&&key==='tasks'))
+   .map(([key,count])=>[t(deletionCountLabels[key]),count,number])])+
+  (monthTasks.length?'<details><summary>'+h(t("Задачи по месяцам"))+'</summary>'+table([t("Месяц"),t("Задачи")],monthTasks)+'</details>':'');
+ const currentEmployees=preview.affected_employees||[];
+ if(!preview.can_delete){
+  const employees=currentEmployees.length?'<div><h3>'+h(t("Карточки сотрудников"))+'</h3><div class="buttons">'+
+   currentEmployees.map(row=>button(row.full_name||row.employee_key,'employee',row.employee_key,'compact','more')).join('')+'</div>'+
+   (preview.counts?.employees>currentEmployees.length?'<p class="cell-sub">'+h(t("Показано ")+number(currentEmployees.length)+t(" из ")+number(preview.counts.employees))+'</p>':'')+'</div>':'';
+  show(heading,'<div class="form">'+facts+notice(translateMessage(preview.blocker)||t("Удаление недоступно."),true)+employees+'</div>',true);
+  return;
+ }
+ const confirmation=t("УДАЛИТЬ");
+ const warning=employee?t("Карточка, задачи и черновые расчёты будут удалены.")+(preview.counts?.accounts?' '+t("Доступ связанного аккаунта будет отозван."):''):
+  t("Подразделение и пустые дочерние подразделения будут удалены. Связанные права доступа будут сняты.");
+ form(heading,facts+notice(warning+' '+t("Перед удалением сервер создаст резервную копию базы."),true)+(preview.counts?.published_results?notice(t("Данные закрытых периодов доступны в опубликованных отчётах.")):'')+
+  field(t("Причина удаления"),'reason',{type:'textarea',required:true,attr:'maxlength="500"'})+
+  field(t("Подтверждение"),'confirmation',{required:true,help:t("Введите слово ")+confirmation,attr:'autocomplete="off"'}),async values=>{
+   if(values.confirmation.trim()!==confirmation)throw new Error(t("Введите слово ")+confirmation);
+   await api(path,{method:'DELETE',body:{reason:values.reason.trim()},etag});
+   const message=employee?t("Сотрудник и задачи удалены."):t("Подразделение удалено.");
+   try{await success(message,true);}
+   catch(error){if(error.status!==401)throw error;resetLogin();flash(message);}
+  },t("Удалить из рабочей базы"));
+ state.retryDialog=()=>previewDeletion(kind,id);
 }
 const accountRoles=()=>['ADMIN','HR','DIRECTOR','TEAM_LEAD','EMPLOYEE'].map(role=>[role,label(role)]);
 const accountPath=id=>'users/'+(id?enc(id)+'/':'');
@@ -1438,14 +1896,17 @@ const eventLabels={EMPLOYEE_CREATED:'Создан сотрудник',EMPLOYEE_U
 Object.assign(eventLabels,{
  EMPLOYEE_ARCHIVED:'Карточка сотрудника архивирована',EMPLOYEE_RESTORED:'Карточка сотрудника восстановлена',EMPLOYEE_DELETED:'Карточка сотрудника удалена',
  ASSIGNMENT_CANCELLED:'Будущее назначение отменено',TASK_ARCHIVED:'Снята задача',QUARTER_COEFFICIENT_CHANGED:'Изменён коэффициент квартала',
+ QUARTER_GOAL_CREATED:'Создана квартальная цель',QUARTER_GOAL_UPDATED:'Изменена квартальная цель',QUARTER_GOAL_ARCHIVED:'Снята квартальная цель',
  QUARTER_REOPENED:'Открыт квартал повторно',
  USER_DELETED:'Учётная запись удалена',USER_ACTIVATED:'Учётная запись активирована',PASSWORD_RESET:'Пароль изменён',ORG_UNIT_DELETED:'Удалено подразделение',
  LOGIN:'Вход в систему',LOGOUT:'Выход из системы',LOGIN_FAILED:'Ошибка входа',EXPORT_DOWNLOADED:'Выгрузка скачана',
- AUDIT_RESTORED:'Запись восстановлена из аудита',
+ BACKUP_CREATED:'Создана резервная копия',BACKUP_DOWNLOADED:'Резервная копия скачана',
+ AUDIT_RESTORED:'Запись восстановлена из аудита',EMPLOYEE_PURGED:'Сотрудник и задачи удалены',ORG_BRANCH_PURGED:'Подразделение удалено из рабочей базы',
 });
 const eventName=code=>t(eventLabels[code]) || code;
 const auditObjectLabels={employee:'Сотрудник',task:'Задача',brands:'Бренд',departments:'Департамент',teams:'Отдел',
- account_user:'Учётная запись',period_month:'Месяц',period_quarter:'Квартал',quarter_coefficient:'Коэффициент квартала',xlsx_job:'Операция Excel'};
+ quarter_goal:'Квартальная цель',
+ account_user:'Учётная запись',period_month:'Месяц',period_quarter:'Квартал',quarter_coefficient:'Коэффициент квартала',xlsx_job:'Операция Excel',database_backup:'Резервная копия'};
 const auditObjectName=type=>t(auditObjectLabels[type])||type||'—';
 let auditActors=new Map();
 const auditActor=row=>auditActors.get(row.actor_id)||(row.actor_id===state.user?.id?state.user?.email:null)||row.actor_id||t("Система");
@@ -1467,7 +1928,10 @@ async function auditView(){
 }
 const auditFields=[['title','Название'],['description','Описание'],['employee_key','Табельный номер'],['full_name','ФИО'],['position','Должность'],
  ['name','Название'],['code','Код'],['email','Email'],['role','Роль',label],['category','Категория',label],['weight_pct','Вес',percent],
- ['value_target','План, ед.'],['value_fact','Факт, ед.'],['completion_pct','Выполнение',percent],['contribution_pct','Вклад, п. п.',points],
+ ['calculation_type','Правило расчёта',calculationLabel],['value_unit','Единица измерения'],
+ ['value_target','План',(value,record)=>taskQuantity({...record,value_target:value},'target')],
+ ['value_fact','Факт',(value,record)=>taskQuantity({...record,value_fact:value},'fact')],
+ ['completion_pct','Выполнение',percent],['contribution_pct','Вклад, п. п.',points],
  ['coefficient_pct','Коэффициент',percent],['effective_from','Начало назначения',date],['effective_to','Окончание назначения',date],
  ['brand_name','Бренд'],['department_name','Департамент'],['team_name','Отдел'],
  ['archived_at','Архив',value=>value?t("В архиве"):t("Активна")],['is_active','Состояние записи',value=>label(value?'ACTIVE':'INACTIVE')],
@@ -1475,7 +1939,8 @@ const auditFields=[['title','Название'],['description','Описание
  ['view_scopes','Просмотр',values=>scopeNames(rows(values))],['upload_scopes','Загрузка данных',values=>scopeNames(rows(values))],
  ['brand_ids','Назначенные бренды',ids=>rows(ids).map(id=>unitName(unit('brands',id))).filter(Boolean).join(', ')||t("Бренды не назначены")],
  ['status','Состояние',label],['month','Месяц',monthName],['quarter','Квартал',quarterName],['publication_version','Версия'],['approval_reference','Реквизиты согласования'],
- ['approval_date','Дата согласования',date],['rows','Строк',number],['kind','Тип данных',value=>t(xlsxKinds[value]||({tasks:'Задачи',employees:'Сотрудники'})[value])||value]];
+ ['approval_date','Дата согласования',date],['rows','Строк',number],['size_bytes','Размер',formatBackupSize],
+ ['kind','Тип данных',value=>t(xlsxKinds[value]||backupKinds[value]||({tasks:'Задачи',employees:'Сотрудники'})[value])||value]];
 const auditRecord=value=>value&&typeof value==='object'&&!Array.isArray(value)?value:{};
 function auditContent(row){
  const delta=auditRecord(row.delta), before=auditRecord(delta.before??delta.from??delta.previous), after=auditRecord(delta.after??delta.to);
@@ -1488,15 +1953,16 @@ function auditContent(row){
   const fromTo=auditRecord(delta[key]);
   const previous=Object.hasOwn(fromTo,'from')?fromTo.from:before[key];
   const current=Object.hasOwn(fromTo,'to')?fromTo.to:after[key];
-  const display=value=>h(value==null&&key!=='archived_at'?'—':format(value));
+  const display=(value,record=subject)=>h(value==null&&key!=='archived_at'?'—':format(value,record));
   if(previous!==undefined&&current!==undefined&&JSON.stringify(previous)!==JSON.stringify(current)) {
-   changes.push(tr(h(t(name)),display(previous),display(current)));
+   changes.push(tr(h(t(name)),display(previous,before),display(current,after)));
   }else if(property!=null&&(typeof property!=='object'||Array.isArray(property)&&['brand_ids','view_scopes','upload_scopes'].includes(key))){
    facts.push([t(name),property,display]);
   }
  }
  for(const [key,value] of Object.entries(auditRecord(delta.counts))){
-  if(Object.hasOwn(countLabels,key)&&typeof value==='number')facts.push([t(countLabels[key]),value,number]);
+  const labels=row.event_code==='EMPLOYEE_PURGED'||row.event_code==='ORG_BRANCH_PURGED'?deletionCountLabels:countLabels;
+  if(Object.hasOwn(labels,key)&&typeof value==='number'&&value>0)facts.push([t(labels[key]),value,number]);
  }
  return detail([[t("Дата"),date(row.occurred_at,true)],[t("Инициатор"),auditActor(row)],[t("Объект"),auditObjectName(row.object_type)],
   [t("Результат"),label(row.outcome)],...facts,...(row.reason?[[t("Причина"),row.reason]]:[])])+
@@ -1505,7 +1971,9 @@ function auditContent(row){
 const auditPath=id=>'audit-events/'+enc(id)+'/';
 async function auditDetail(id){
  const {data:row}=await api(auditPath(id));
- const recovery=row.recovery?.available?'<div class="buttons">'+button(t("Восстановить"),'audit-restore',String(row.id),'primary','refresh')+'</div>':
+ const backupId=admin()&&(row.delta?.backup_id||(row.object_type==='database_backup'?row.object_id:null));
+ const recovery=backupId?'<div class="buttons">'+href(t("Скачать резервную копию"),backupFile(backupId),'download')+'</div>':
+  row.recovery?.available?'<div class="buttons">'+button(t("Восстановить"),'audit-restore',String(row.id),'primary','refresh')+'</div>':
   row.recovery?.reason?notice(translateMessage(row.recovery.reason)):'';
  const technical=detail([[t("Код события"),row.event_code],[t("Идентификатор объекта"),row.object_id],[t("Запрос"),row.request_id]])+
   (Object.keys(auditRecord(row.delta)).length?'<pre class="pre-wrap">'+h(JSON.stringify(row.delta,null,2))+'</pre>':'');
@@ -1520,4 +1988,31 @@ async function confirmAuditRestore(id){
    await api(auditPath(id)+'restore/',{method:'POST',body:{reason:data.reason.trim()}});
    await success(t("Запись восстановлена."),true);
   },t("Восстановить"));
+}
+const backupKinds={manual:'Ручная',before_deletion:'Перед удалением'};
+const backupFile=id=>'/api/v1/backups/'+enc(id)+'/file/';
+function formatBackupSize(bytes){
+ const megabytes=bytes>=1024*1024;
+ return numberFormat(1).format(bytes/(megabytes?1024*1024:1024))+' '+t(megabytes?'МиБ':'КиБ');
+}
+async function backupsView(){
+ const kinds=[['manual',t("Ручные")],['before_deletion',t("Автоматические")]];
+ const kind=state.filter.backupKind||'manual';
+ const {data}=await api('backups/',{query:{kind,page:state.page,page_size:20}});
+ const entries=rows(data).map(row=>tr(h(date(row.created_at,true)),h(row.name),h(formatBackupSize(row.size_bytes)),
+  href(t("Скачать"),backupFile(row.id),'download')));
+ const controls='<div class="segment" role="group" aria-label="'+h(t("Тип копий"))+'">'+kinds.map(([id,label])=>
+  '<button type="button" data-action="backup-kind" data-value="'+id+'" aria-pressed="'+(kind===id)+'">'+h(label)+'</button>').join('')+'</div>';
+ const retention=kind==='manual'?t("Ручные копии хранятся в отдельной папке до удаления администратором."):
+  t("Сервер хранит до 20 последних копий, созданных перед удалением.");
+ return title(t("Резервные копии"),t("SQLite-копии для восстановления рабочей базы"),button(t("Создать копию"),'backup-create','','primary','add'))+
+  panel(t("Копии на сервере"),entries.length?table([t("Создана"),t("Файл"),t("Размер"),''],entries,pagination(data,false,t("Копий"))):empty(t("Копий этого типа пока нет.")),controls,retention,true);
+}
+async function createBackup(target){
+ target.disabled=true;
+ try{
+  await api('backups/',{method:'POST',body:{}});
+  flash(t("Резервная копия создана."));
+  if(state.view==='backups'){state.filter.backupKind='manual';state.page=1;await render();}
+ }finally{target.disabled=false;}
 }

@@ -106,6 +106,7 @@ export function auditEvents(api) {
     if (get(`SELECT 1 FROM audit_events WHERE event_code='AUDIT_RESTORED' AND object_type=? AND object_id=?
       AND json_extract(delta,'$.original_event_id')=? LIMIT 1`,object_type,object_id,id)) conflict();
     if (object_type==='task' && event_code==='TASK_ARCHIVED') return api.domain.archivedTaskRecovery(user,event);
+    if (object_type==='quarter_goal' && event_code==='QUARTER_GOAL_ARCHIVED') return api.quarterGoals.archivedRecovery(user,event);
     if (object_type==='employee' && event_code==='EMPLOYEE_ARCHIVED') return archivedEmployee(user,event);
     if (object_type==='employee' && event_code==='EMPLOYEE_DELETED') return deletedEmployee(user,event);
     if (Object.hasOwn(ORG_TYPES,object_type)) {

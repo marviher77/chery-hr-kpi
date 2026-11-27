@@ -284,15 +284,16 @@ test('A future transfer takes effect on its date and an old team grant does not 
   simulationDay='2026-11-25';
   assert.equal((await lead.send('/auth/me/')).status,401);
   const afterTransfer=await hr.send('/employees/000422/');
-  const formerTitle=afterTransfer.data.position;
   const newTitle='Regional Dealer Network Manager';
   assert.equal(okay(await hr.send('/employees/000422/',{method:'PATCH',tag:afterTransfer.tag,body:{position:newTitle}})).position,newTitle);
   const formerMonth=okay(await hr.send(`/tasks/?month=${taskMonth}&employee_key=000422`)).results;
   assert.ok(formerMonth.length && formerMonth.every(row=>row.position===null));
   const uploadTarget=okay(await hr.send(`/months/${taskMonth}/upload-targets/?q=000422`)).results[0];
   assert.equal(uploadTarget.position,null);
-  const formerQuarter=okay(await hr.send('/reports/quarterly/?quarter=2026-Q3&q=000422')).results[0];
-  assert.equal(formerQuarter.position,formerTitle);
+  const goalQuarter=okay(await hr.send('/reports/quarterly/?quarter=2026-Q3&q=000422')).results[0];
+  assert.equal(goalQuarter.position,newTitle);
+  assert.equal(goalQuarter.org.team_id,outsider.org.team_id);
+  assert.equal(goalQuarter.months.find(row=>row.month===closingMonth).position,afterTransfer.data.position);
   simulationDay='2026-11-28';
   assert.equal((await lead.send('/auth/me/')).status,401);
   const admin=await agent().login('admin');
@@ -365,4 +366,156 @@ test('Measured Excel preview protects brand boundaries, then stores the same exa
   assert.equal(reset.completion_pct,null);
   assert.equal(reset.contribution_pct,null);
   assert.equal(okay(await hr.send(point(taskMonth,employee))).readiness,'INCOMPLETE');
+});
+
+test('Task workbooks preview, persist and round-trip signed growth, top ranks and binary results',async()=>{
+  const admin=await agent().login('admin');
+  const {id:brand_id}=okay(await admin.send('/org/brands/')).results.find(brand=>brand.code==='TENET');
+  const {id:team_id}=okay(await admin.send('/org/teams/')).results.find(team=>team.brand_id===brand_id);
+  const employee_key='000902';
+  okay(await admin.send('/employees/',{method:'POST',body:{
+    employee_key,full_name:'Workbook measures',position:'Sales specialist',
+    assignment:{team_id,category:'BUSINESS',effective_from:taskMonth+'-01'},
+  }}),201);
+
+  const headers=['month','employee_key','task_key','title','description','weight_pct','row_version','value_target','value_fact','calculation_type','value_unit'];
+  const record=(title,calculation_type,value_target,value_fact,value_unit)=>({
+    month:taskMonth,employee_key,title,calculation_type,value_target,value_fact,value_unit,weight_pct:20,
+  });
+  const input=[
+    record('Revenue decline','RATIO',0.1,-0.03,'%'),
+    record('Revenue growth','RATIO',10,12,'%'),
+    record('Top 10','TOP_RANK',10,13),
+    record('Meeting missed','BINARY',null,0),
+    record('Meeting not reported','BINARY'),
+  ];
+  function worksheet(records,{unitColumns=true,percentageRows=[]}={}) {
+    const columns=unitColumns?headers:headers.slice(0,-2);
+    const rows=[Object.fromEntries(columns.map(name=>[name,name])),...records].map((entry,index)=>({
+      row:index+1,cells:columns.map((name,column)=>({
+        value:entry[name]??null,column,
+        style:percentageRows.includes(index)&&['value_target','value_fact'].includes(name)?'percent':'text',
+      })),
+    }));
+    return createXlsx([{name:'Tasks',grid:{rows,merges:[],widths:columns.map(()=>20)}}]);
+  }
+  async function stage(bytes,version='1.2') {
+    const form=new FormData();
+    form.set('kind','tasks'); form.set('schema_version',version); form.set('file',new Blob([bytes]),'rules.xlsx');
+    const result=await admin.send('/workbooks/imports/',{method:'POST',key:randomUUID(),form});
+    const job=okay(result,202);
+    const path=`/workbooks/imports/${job.id}/`;
+    const rows=okay(await admin.send(path+'rows/')).results;
+    const commit=async()=>okay(await admin.send(path+'commit/',{method:'POST',tag:result.tag,body:{}}));
+    return {job,rows,commit};
+  }
+  function readRows(bytes,sheet='Tasks') {
+    const [header,...rows]=readXlsx(bytes,sheet);
+    const columns=header.entries.map(cell=>cell.value);
+    return rows.map(row=>Object.fromEntries(columns.map((name,index)=>[name,row.entries[index]])));
+  }
+  async function exportTasks() {
+    const job=okay(await admin.send('/workbooks/exports/',{method:'POST',key:randomUUID(),body:{kind:'tasks',month:taskMonth,filters:{employee_key}}}),202);
+    return okay(await admin.send(`/workbooks/exports/${job.id}/file/`));
+  }
+  const template=okay(await admin.send('/workbooks/templates/tasks/'));
+  const [head]=readXlsx(template,'Tasks');
+  assert.ok(['calculation_type','value_unit'].every(name=>head.entries.some(cell=>cell.value===name)));
+  const rankingExample=readRows(template,'Пример (не импортируется)').find(row=>row.calculation_type.value==='TOP_RANK');
+  assert.equal(rankingExample.completion_pct.value,'76.92');
+
+  const invalid=await stage(worksheet([
+    record('Bad rank','TOP_RANK',10,13.5),
+    record('Bad yes/no','BINARY',null,2),
+    record('Percent format for quantity','RATIO',0.1,-0.03,'items'),
+  ],{percentageRows:[3]}));
+  assert.equal(invalid.job.status,'INVALID');
+  assert.deepEqual(invalid.rows.map(row=>row.errors.map(error=>error.field)),[['value_fact'],['value_fact'],['value_target','value_fact']]);
+
+  const preview=await stage(worksheet(input,{percentageRows:[1]}));
+  assert.equal(preview.job.status,'READY');
+  assert.equal(preview.job.schema_version,'1.2');
+  assert.deepEqual(preview.rows.map(({calculated})=>[calculated.completion_pct,calculated.contribution_pct]),[
+    ['0.00','0.00'],['120.00','24.00'],['76.92','15.38'],['0.00','0.00'],[null,null],
+  ]);
+  assert.deepEqual([preview.rows[0].fields.value_target,preview.rows[0].fields.value_fact],['10','-3']);
+  await preview.commit();
+
+  const path=taskPath(taskMonth,employee_key);
+  const rows=okay(await admin.send(path)).results;
+  const map=Object.fromEntries(rows.map(row=>[row.title,row]));
+  assert.equal(map['Revenue decline'].value_fact,'-3');
+  assert.equal(map['Meeting missed'].value_fact,'0');
+  assert.equal(map['Meeting not reported'].value_fact,null);
+  assert.equal(map['Meeting missed'].value_target,'1');
+  const bytes=await exportTasks();
+  const values=readRows(bytes);
+  const decline=values.find(row=>row.title.value==='Revenue decline');
+  assert.equal(decline.value_fact.value,'-3');
+  assert.equal(decline.value_fact.type,'n');
+  assert.equal(decline.value_unit.value,'%');
+  const ranked=values.find(row=>row.title.value==='Top 10');
+  assert.deepEqual([ranked.completion_pct.value,ranked.contribution_pct.value],['76.92','15.38']);
+  assert.equal((await stage(bytes)).job.counts.unchanged,5);
+
+  const old=await stage(worksheet([
+    {...map['Top 10'],month:taskMonth,weight_pct:20,value_target:10,value_fact:8},
+    {...map['Revenue decline'],month:taskMonth,weight_pct:20,value_target:10,value_fact:8},
+  ],{unitColumns:false}),'1.1');
+  assert.equal(old.job.status,'READY',JSON.stringify(old.rows.map(row=>row.errors)));
+  assert.equal(old.job.schema_version,'1.1');
+  assert.deepEqual(old.rows.map(row=>[row.calculated.completion_pct,row.calculated.contribution_pct]),[['125.00','25.00'],['80.00','16.00']]);
+  await old.commit();
+  const after=okay(await admin.send(path)).results;
+  assert.equal(after.find(row=>row.title==='Top 10').calculation_type,'TOP_RANK');
+  assert.equal(after.find(row=>row.title==='Revenue decline').value_unit,'%');
+  const improved=readRows(await exportTasks()).find(row=>row.title.value==='Top 10');
+  assert.deepEqual([improved.completion_pct.value,improved.contribution_pct.value],['125.00','25.00']);
+});
+
+test('Task scoring revisions require a fresh preview and a fresh approval for open months with ranks',async()=>{
+  const admin=await agent().login('admin');
+  const month='2027-02',employee_key='000903';
+  const brand_id=okay(await admin.send('/org/brands/',{method:'POST',body:{code:'RANK_QA',name:'Ranking QA'}}),201).id;
+  const department_id=okay(await admin.send('/org/departments/',{method:'POST',body:{brand_id,code:'QA',name:'Quality'}}),201).id;
+  const team_id=okay(await admin.send('/org/teams/',{method:'POST',body:{department_id,code:'QA',name:'Quality'}}),201).id;
+  okay(await admin.send('/employees/',{method:'POST',body:{
+    employee_key,full_name:'Scoring revision',position:'Sales specialist',assignment:{team_id,category:'BUSINESS',effective_from:month+'-01'},
+  }}),201);
+  okay(await admin.send('/months/',{method:'POST',body:{month}}),201);
+
+  const headers=['month','employee_key','task_key','title','description','weight_pct','row_version','value_target','value_fact','calculation_type'];
+  const workbook=createXlsx([{name:'Tasks',headers,numeric:[5,6,7,8],rows:[[month,employee_key,null,'Top 10',null,'100.00',null,'10','13','TOP_RANK']]}]);
+  async function upload() {
+    const form=new FormData();
+    form.set('kind','tasks');form.set('schema_version','1.2');form.set('file',new Blob([workbook]),'rank-revision.xlsx');
+    const ready=await admin.send('/workbooks/imports/',{method:'POST',key:randomUUID(),form});
+    const job=okay(ready,202);
+    return {tag:ready.tag,job,path:`/workbooks/imports/${job.id}/`};
+  }
+  const old=await upload();
+  app.api.run("UPDATE workbook_jobs SET options=json_remove(options,'$.task_scoring_revision') WHERE id=?",old.job.id);
+  assert.equal(okay(await admin.send(`/workbooks/jobs/${old.job.id}/`)).status,'STALE');
+  assert.equal(okay(await admin.send(old.path+'rows/'),409).code,'PREVIEW_STALE');
+  assert.equal(okay(await admin.send(old.path+'commit/',{method:'POST',tag:old.tag,body:{}}),409).code,'PREVIEW_STALE');
+  assert.equal(okay(await admin.send(taskPath(month,employee_key))).count,0);
+
+  const replacement=await upload();
+  assert.equal(okay(await admin.send(replacement.path+'rows/')).results[0].calculated.completion_pct,'76.92');
+  okay(await admin.send(replacement.path+'commit/',{method:'POST',tag:replacement.tag,body:{}}));
+
+  const readinessPath=id=>`/months/${month}/readiness/?brand_id=${id}`;
+  const legacyTag=id=>app.api.etag(`month:${month}:${id}:v${app.api.periods.brandMonth(month,id).version}:s${app.api.brandScopeVersion(id)}`);
+  const {tag}=await admin.send(readinessPath(brand_id));
+  assert.notEqual(tag,legacyTag(brand_id));
+  const unaffected=okay(await admin.send('/org/brands/')).results.find(brand=>brand.code==='TENET').id;
+  assert.equal((await admin.send(readinessPath(unaffected))).tag,legacyTag(unaffected));
+  const approval=async()=>okay(await admin.send('/workbooks/exports/',{method:'POST',tag,key:randomUUID(),body:{kind:'summary',month,brand_id,approval:true}}),202);
+  const oldApproval=await approval();
+  app.api.run('UPDATE workbook_jobs SET source_etag=? WHERE id=?',legacyTag(brand_id),oldApproval.id);
+  const lock=(job,match=tag)=>admin.send(`/months/${month}/lock/`,{method:'POST',tag:match,body:{brand_id,approval_export_id:job.id,approval_date:'2027-03-02'}});
+  assert.equal(okay(await lock(oldApproval,legacyTag(brand_id)),412).code,'PRECONDITION_FAILED');
+  assert.equal(okay(await lock(oldApproval),409).code,'APPROVAL_EXPORT_INVALID');
+  assert.equal(okay(await lock(await approval())).status,'LOCKED');
+  assert.equal(okay(await admin.send(point(month,employee_key))).kpi_pct,'76.92');
 });

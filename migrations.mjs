@@ -1,3 +1,5 @@
+import { detachHistoricalTables, historicalTablesToDetach } from './publication-history.mjs';
+
 function columns(db, table) {
   return new Set(db.prepare(`PRAGMA table_info(${table})`).all().map(row=>row.name));
 }
@@ -6,7 +8,9 @@ export function migrate(db, schema, { demo }) {
   const accountTable=db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
   const oldAccounts=!accountTable.sql.includes("'ADMIN'");
   const upgradeAccounts=!accountTable.sql.includes("'EMPLOYEE'");
-  if (upgradeAccounts) db.exec('PRAGMA foreign_keys=OFF');
+  const historicalTables=historicalTablesToDetach(db);
+  const rebuild=upgradeAccounts || historicalTables.length>0;
+  if (rebuild) db.exec('PRAGMA foreign_keys=OFF');
   db.exec('BEGIN IMMEDIATE');
   try {
     if (upgradeAccounts) {
@@ -32,23 +36,29 @@ export function migrate(db, schema, { demo }) {
       }
       db.exec('DROP TABLE users; ALTER TABLE users_upgrade RENAME TO users;');
     }
+    const taskMeasurementFields={
+      calculation_type:"TEXT NOT NULL DEFAULT 'RATIO' CHECK(calculation_type IN ('RATIO','TOP_RANK','BINARY'))",
+      value_unit:'TEXT',
+    };
     for (const [table,fields] of Object.entries({
-      tasks:{value_target:'TEXT',value_fact:'TEXT',calc_mode:"TEXT NOT NULL DEFAULT 'LEGACY' CHECK(calc_mode IN ('LEGACY','VALUES'))",source_result:'TEXT'},
+      tasks:{value_target:'TEXT',value_fact:'TEXT',calc_mode:"TEXT NOT NULL DEFAULT 'LEGACY' CHECK(calc_mode IN ('LEGACY','VALUES'))",source_result:'TEXT',...taskMeasurementFields},
+      quarter_goals:taskMeasurementFields,
       employees:{archived_at:'TEXT',directory_brand_id:'TEXT REFERENCES brands(id)',position:'TEXT'},
       users:{deleted_at:'TEXT',delete_records:'INTEGER NOT NULL DEFAULT 0'},
-      month_publications:{brand_id:'TEXT REFERENCES brands(id)'},
-      quarter_publications:{brand_id:'TEXT REFERENCES brands(id)'},
+      month_publications:{brand_id:'TEXT'},
+      quarter_publications:{brand_id:'TEXT'},
       audit_events:{brand_ids:"TEXT NOT NULL DEFAULT '[]'"},
     })) {
       const present=columns(db,table);
       for (const [name,definition] of Object.entries(fields)) if (!present.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
     }
-    if (upgradeAccounts && db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Migration would leave broken references');
+    detachHistoricalTables(db,schema,historicalTables);
+    if (rebuild && db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Migration would leave broken references');
     db.exec('COMMIT');
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
   } finally {
-    if (upgradeAccounts) db.exec('PRAGMA foreign_keys=ON');
+    if (rebuild) db.exec('PRAGMA foreign_keys=ON');
   }
 }

@@ -20,8 +20,12 @@ export function periods(api) {
     previous.month,previous.brand_id,status,previous.version+1,publicationId);
   }
 
-  function currentSnapshots(month,employee=null) {
+  function currentSnapshots(month,employee=null,includeArchivedBrands=false) {
     const states=new Map(monthStates(month).filter(row=>row.status==='LOCKED').map(row=>[row.brand_id,row.current_publication_id]));
+    if (includeArchivedBrands) for (const {brand_id,publication_id} of api.all(`SELECT r.brand_id,r.publication_id
+      FROM archived_month_releases r WHERE r.month=? AND NOT EXISTS (SELECT 1 FROM brands b WHERE b.id=r.brand_id)`,month)) {
+      states.set(brand_id,publication_id);
+    }
     const ids=[...new Set(states.values())].filter(Boolean);
     if (!ids.length) return [];
     const sql=`SELECT publication_id,payload FROM month_results WHERE publication_id IN (${ids.map(()=>'?').join(',')})${employee?' AND employee_id=?':''}`;
@@ -29,6 +33,20 @@ export function periods(api) {
       const row=JSON.parse(item.payload);
       return states.get(row.org?.brand_id)===item.publication_id ? [row] : [];
     }).sort((left,right)=>(right.attribution_date??'').localeCompare(left.attribution_date??'') || (right.publication_version??0)-(left.publication_version??0));
+  }
+
+  function archiveDeletedOrg({teamIds=[],brandId=null}) {
+    for (const team of teamIds) api.run(`INSERT OR REPLACE INTO archived_assignment_teams
+      SELECT org.* FROM assignment_organization org WHERE org.team_id=?
+      AND EXISTS (SELECT 1 FROM assignments WHERE team_id=org.team_id)`,team);
+    if (!brandId) return;
+    api.run(`INSERT INTO archived_report_brands(id,code,name,archived_at) SELECT id,code,name,? FROM brands WHERE id=?
+      ON CONFLICT(id) DO UPDATE SET code=excluded.code,name=excluded.name,archived_at=excluded.archived_at`,api.now(),brandId);
+    api.run('DELETE FROM archived_month_releases WHERE brand_id=?',brandId);
+    api.run(`INSERT INTO archived_month_releases(month,brand_id,publication_id)
+      SELECT m.month,?,CASE WHEN s.brand_id IS NULL THEN m.current_publication_id ELSE s.current_publication_id END
+      FROM months m LEFT JOIN month_brand_states s ON s.month=m.month AND s.brand_id=?
+      WHERE COALESCE(s.status,m.status)='LOCKED'`,brandId,brandId);
   }
 
   function availableBrands(user) {
@@ -55,5 +73,5 @@ export function periods(api) {
       ON CONFLICT(quarter,brand_id) DO UPDATE SET current_publication_id=excluded.current_publication_id`,quarter,brand,release);
   }
 
-  return {monthStates,brandMonth,setBrandMonth,currentSnapshots,availableBrands,selectBrand,quarterRelease,setQuarterRelease};
+  return {monthStates,brandMonth,setBrandMonth,currentSnapshots,archiveDeletedOrg,availableBrands,selectBrand,quarterRelease,setQuarterRelease};
 }

@@ -216,7 +216,37 @@ test('Employees can read and edit only their own existing open tasks', async t=>
   expect(await actor.send(taskList(ownKey),{method:'PATCH',body:{weights:[{task_key:own.task_key,weight_pct:'35'}]}}),403);
   expect(await actor.send(taskPath(own),{method:'DELETE'}),403);
   expect(await actor.send('/workbooks/imports/',{method:'POST',form:importTasks([own],'65'),key:randomUUID()}),403);
-  for (const path of ['/employees/','/org/brands/','/users/','/audit-events/','/quarters/',
+  assert.deepEqual(expect(await actor.send('/quarters/')).data.results,[]);
+  const quarter='2026-Q4';
+  const goalSet=key=>'/quarters/'+quarter+'/employees/'+key+'/goals/';
+  async function addGoal(key) {
+    const {tag}=expect(await admin.send(goalSet(key)));
+    const {data}=expect(await admin.send(goalSet(key),{method:'POST',tag,body:{title:'Goal '+key,weight_pct:100,value_target:50,value_fact:40}}),201);
+    return goalSet(key)+data.goal_key+'/';
+  }
+  const ownGoal=await addGoal(ownKey), otherGoal=await addGoal(colleagueKey);
+  await addGoal('000433');
+  assert.deepEqual(expect(await actor.send('/quarters/')).data.results.map(row=>row.quarter),[quarter]);
+  const ownGoals=expect(await actor.send('/quarter-goals/?quarter='+quarter)).data.results;
+  assert.deepEqual(ownGoals.map(row=>row.employee_key),[ownKey]);
+  assert.equal(ownGoals[0].can_edit,true);
+  assert.equal(ownGoals[0].can_create,false);
+  expect(await actor.send(otherGoal),404);
+  expect(await actor.send(otherGoal,{method:'PATCH',tag:'"1"',body:{value_fact:20}}),404);
+  expect(await actor.send(goalSet(ownKey),{method:'POST',tag:'"1"',body:{title:'New goal'}}),403);
+  expect(await actor.send(ownGoal,{method:'DELETE'}),403);
+  const ownGoalRead=expect(await actor.send(ownGoal));
+  const ownGoalEdit=expect(await actor.send(ownGoal,{method:'PATCH',tag:ownGoalRead.tag,body:{value_fact:60}}));
+  assert.equal(ownGoalEdit.data.contribution_pct,'120.00');
+  expect(await actor.send(ownGoal,{method:'PATCH',tag:ownGoalRead.tag,body:{value_fact:65}}),412);
+  const closePath='/quarters/'+quarter+'/';
+  const readyQuarter=expect(await admin.send(closePath+'readiness/?brand_id='+employeeRecord.org.brand_id));
+  assert.equal(readyQuarter.data.can_close,true);
+  expect(await admin.send(closePath+'lock/',{method:'POST',tag:readyQuarter.tag,body:{brand_id:employeeRecord.org.brand_id}}));
+  assert.equal(expect(await actor.send(ownGoal)).data.can_edit,false);
+  expect(await actor.send(ownGoal,{method:'PATCH',tag:ownGoalEdit.tag,body:{value_fact:70}}),409);
+  assert.equal(expect(await actor.send(taskPath(own))).data.can_edit,true);
+  for (const path of ['/employees/','/org/brands/','/users/','/audit-events/',
     `/reports/monthly/?month=${month}`,`/months/${month}/employees/${ownKey}/`]) {
     expect(await actor.send(path),403);
   }

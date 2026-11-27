@@ -203,7 +203,17 @@ def monthly_task(row, row_number, month, offset, formats):
     }
 
 
-def employee_blocks(sheet_index, rows, months, formats):
+def quarterly_goal(row, row_number, formats):
+    goal = monthly_task(row, row_number, None, 2, formats)
+    if goal is None:
+        return None
+    del goal['month']
+    contribution = weighted_percent(at(row, 8), formats)
+    goal['contribution_units'] = numeric_string(contribution * 10**12, 0) if contribution is not None else None
+    return goal
+
+
+def employee_blocks(sheet_index, rows, months, formats, quarter=None):
     headers = [number for number, row in rows.items() if text(at(row, 0)).casefold() == 'name'
                and text(at(row, 2)) == 'KPI' and text(at(row, 11)) == 'KPI']
     for index, number in enumerate(headers):
@@ -215,15 +225,27 @@ def employee_blocks(sheet_index, rows, months, formats):
         title_row = rows.get(number+1, {})
         if text(at(title_row, 0)).casefold() != 'position':
             raise ValueError('An employee block is missing its Position row.')
-        yield {
+        block = {
             'sheet_index': sheet_index, 'name_row': number, 'full_name': text(at(rows[number], 1)),
             'position': text(at(title_row, 1)) or None,
             'tasks': [task for row_number in range(number+2, next_header-1) for month, offset in zip(months, offsets)
                       if (task := monthly_task(rows.get(row_number, {}), row_number, month, offset, formats)) is not None],
         }
+        if quarter is not None:
+            if [text(at(rows[number], index)) for index in (3, 4, 6)] != ['Description', 'Targets', 'Result']:
+                raise ValueError('An employee block is missing its quarterly goal columns.')
+            if [text(at(title_row, index)) for index in (4, 5, 6, 7, 8)] != [
+                'Value', 'Weight', 'Value', '% of Target', 'Target achievement',
+            ]:
+                raise ValueError('An employee block has unexpected quarterly goal fields.')
+            block['quarter_goals'] = [
+                goal for row_number in range(number+2, next_header-1)
+                if (goal := quarterly_goal(rows.get(row_number, {}), row_number, formats)) is not None
+            ]
+        yield block
 
 
-def extract(path):
+def extract(path, *, include_quarter_goals=False):
     if path.stat().st_size > MAX_PART:
         raise ValueError('Workbook file exceeds the size limit.')
     workbook = path.read_bytes()
@@ -232,7 +254,8 @@ def extract(path):
                    for item in nodes(xml(archive, 'xl/styles.xml').find(f'{MAIN}numFmts'), 'numFmt')}
         sheets = list(workbook_rows(archive))
     quarter, months, roster = overview(next(rows for _, name, rows in sheets if name == 'Overview'))
-    blocks = [block for index, name, rows in sheets if name != 'Overview' for block in employee_blocks(index, rows, months, formats)]
+    blocks = [block for index, name, rows in sheets if name != 'Overview'
+              for block in employee_blocks(index, rows, months, formats, quarter if include_quarter_goals else None)]
     directory = {}
     for employee in roster:
         directory.setdefault(person_key(employee['full_name']), []).append(employee['source_row'])
@@ -262,6 +285,8 @@ def extract(path):
         'flags': dict(Counter(flag for task in eligible for flag in task['flags'])),
         'calculation_kinds': dict(Counter(task['calculation_kind'] for task in eligible)),
     }
+    if include_quarter_goals:
+        summary['quarter_goal_rows'] = sum(len(block['quarter_goals']) for block in blocks)
     return {'format': 'esteo-hr-kpi-cache-v1', 'source_sha256': sha256(workbook).hexdigest(),
             'brand_code': 'ESTEO', 'period': quarter, 'months': months, 'employees': roster, 'blocks': blocks, 'summary': summary}
 
@@ -270,8 +295,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path, help='ESTEO source workbook')
     parser.add_argument('output', type=Path, help='New local JSON file containing confidential extracted HR data')
+    parser.add_argument('--quarter-goals', action='store_true', help='Include the individual quarterly goal blocks')
     args = parser.parse_args()
-    result = extract(args.source)
+    result = extract(args.source, include_quarter_goals=args.quarter_goals)
     with args.output.open('x', encoding='utf-8') as output:
         json.dump(result, output, ensure_ascii=False, indent=2, allow_nan=False)
         output.write('\n')

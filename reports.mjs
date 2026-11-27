@@ -1,10 +1,12 @@
-import { KPI_SCALE, hundredths, importedTaskResult, percentage as percent, taskContribution } from './public/task-math.js';
+import { KPI_SCALE, TASK_SCORING_REVISION, hundredths, importedTaskResult, percentage as percent, taskContribution } from './public/task-math.js';
+import { QUARTER_GOALS } from './quarter-goals.mjs';
 
 const MONTH = /^(?!0000)\d{4}-(?:0[1-9]|1[0-2])$/;
 const QUARTER = /^(?!0000)\d{4}-Q[1-4]$/;
 const YEAR = /^(?!0000)\d{4}$/;
 const HR = { hr: true };
 const FORMULA = '1.1';
+const MONTHLY_LEGACY = 'MONTHLY_LEGACY';
 const MONTH_UNITS = KPI_SCALE / 100n;
 const QUARTER_UNITS = 3n * MONTH_UNITS;
 const MONTH_FILTERS = ['brand_id', 'department_id', 'team_id', 'category', 'readiness', 'q'];
@@ -34,7 +36,7 @@ function previousDay(value) {
   return date.toISOString().slice(0, 10);
 }
 
-function publicRow({ kpi_raw_units, ...row }) {
+function publicRow({ kpi_raw_units, goal_raw_units, ...row }) {
   return {...row,position:row.position??null};
 }
 
@@ -87,10 +89,10 @@ function averages(rows, unitsPerHundredth) {
   for (const row of available) {
     const units=rawUnits(row,unitsPerHundredth);
     kpi+=units;
-    bonus+=units*BigInt(row.bonus_rate_pct.split('.')[0]);
+    bonus+=units*hundredths(row.bonus_rate_pct);
   }
   const base=BigInt(available.length)*unitsPerHundredth;
-  return {avg_kpi_pct:percent(kpi,base),avg_bonus_pct:percent(bonus,base*100n)};
+  return {avg_kpi_pct:percent(kpi,base),avg_bonus_pct:percent(bonus,base*10_000n)};
 }
 
 function averagePercent(rows, field) {
@@ -102,13 +104,19 @@ function quarterlyBonus(row, saved = null) {
   if (row.excel_result && !saved) return {...row,coefficient_version:row.coefficient_version??1};
   const accrued=row.accrued_bonus_pct??row.bonus_pct??null;
   const coefficient=saved?.coefficient_pct??row.coefficient_pct??'100.00';
+  let final=null;
+  if (accrued!==null) {
+    if (!saved&&row.final_bonus_pct!=null) final=row.final_bonus_pct;
+    else if (row.calculation_source===QUARTER_GOALS) {
+      final=percent(rawUnits(row,QUARTER_UNITS)*hundredths(row.bonus_rate_pct)*hundredths(coefficient),3n*KPI_SCALE*1_000_000n);
+    } else final=percent(hundredths(accrued)*hundredths(coefficient),10_000n);
+  }
   return {
     ...row,
     accrued_bonus_pct:accrued,
     coefficient_pct:coefficient,
     coefficient_version:saved?.version??row.coefficient_version??1,
-    final_bonus_pct:accrued===null?null:saved===null&&row.final_bonus_pct!=null?row.final_bonus_pct
-      :percent(hundredths(accrued)*hundredths(coefficient),10_000n),
+    final_bonus_pct:final,
   };
 }
 
@@ -121,7 +129,14 @@ export function reports(api) {
   const byVersion = (kind, period, version) => api.get(`SELECT * FROM ${kind}_publications WHERE ${kind}=? AND version=?`, period, version);
   const publication = (kind, id) => id ? api.get(`SELECT * FROM ${kind}_publications WHERE id=?`, id) : null;
   const savedRows = (kind, id) => api.all(`SELECT payload FROM ${kind}_results WHERE publication_id=?`, id).map(row => JSON.parse(row.payload));
-  const readinessTag = state => api.etag(`month:${state.month}:${state.brand_id}:v${state.version}:s${api.brandScopeVersion(state.brand_id)}`);
+  function readinessTag(state, rows) {
+    const hasRankTasks=state.status==='OPEN' && (rows || api.get(`SELECT 1 FROM tasks
+      WHERE month=? AND calculation_type='TOP_RANK' AND archived_at IS NULL LIMIT 1`,state.month));
+    const rankDraft=hasRankTasks && (rows??currentMonthRows(state.month)).some(row=>
+      row.status==='OPEN' && row.org.brand_id===state.brand_id && row.tasks.some(task=>task.calculation_type==='TOP_RANK'));
+    const scoring=rankDraft?`:task-scoring:${TASK_SCORING_REVISION}`:'';
+    return api.etag(`month:${state.month}:${state.brand_id}:v${state.version}:s${api.brandScopeVersion(state.brand_id)}${scoring}`);
+  }
 
   function requirePeriod(kind, value) {
     const month = kind === 'month';
@@ -156,15 +171,12 @@ export function reports(api) {
     const today = api.today();
     const assignments = api.all(`SELECT a.*, e.employee_key, e.full_name,
       CASE WHEN staff.team_id IS NULL OR staff.team_id=a.team_id THEN e.position END AS position,
-      t.code AS team_code, t.name AS team_name,
-      d.id AS department_id, d.code AS department_code, d.name AS department_name,
-      b.id AS brand_id, b.code AS brand_code, b.name AS brand_name,
+      area.team_code,area.team_name,area.department_id,area.department_code,area.department_name,
+      area.brand_id,area.brand_code,area.brand_name,
       COALESCE(p.version,1) AS period_employee_version, source.payload AS excel_baseline
       FROM assignments a
       JOIN employees e ON e.id=a.employee_id
-      JOIN teams t ON t.id=a.team_id
-      JOIN departments d ON d.id=t.department_id
-      JOIN brands b ON b.id=d.brand_id
+      JOIN assignment_organization area ON area.team_id=a.team_id
       LEFT JOIN period_employees p ON p.employee_id=a.employee_id AND p.month=?
       LEFT JOIN excel_kpi_baselines source ON source.employee_id=a.employee_id AND source.period=?
       LEFT JOIN assignments staff ON staff.id=(SELECT id FROM assignments WHERE employee_id=e.id AND effective_from<=? ORDER BY effective_from DESC LIMIT 1)
@@ -207,12 +219,15 @@ export function reports(api) {
     return [...rows.values()];
   }
 
-  function selectedBrands(user, requested, viewOnly = false) {
+  function selectedBrands(user, requested, viewOnly = false, historical = false) {
+    const archives=historical&&api.access.isAdmin(user)?api.all(`SELECT a.id FROM archived_report_brands a
+      WHERE NOT EXISTS (SELECT 1 FROM brands b WHERE b.id=a.id)`).map(row=>row.id):[];
+    if (requested && archives.includes(requested)) return [requested];
     const selected = periods.selectBrand(user, requested, { required:false });
     const viewing = viewOnly && api.access.isManager(user) ? new Set(api.access.effectiveScopes(user,'view').map(scope=>scope.brand_id)) : null;
     const result = periods.availableBrands(user).map(row=>row.brand_id).filter(brand=>(!selected || selected===brand)&&(!viewing || viewing.has(brand)));
     if (requested && !result.length) api.fail(404,'NOT_FOUND','Бренд недоступен.');
-    return result;
+    return selected?result:[...result,...archives];
   }
 
   function maySeeMonth(user, row) {
@@ -223,7 +238,8 @@ export function reports(api) {
   }
 
   function maySeeQuarter(user, row) {
-    return visible(user,row.org) && row.months.every(month=>month.state==='OUT_OF_EMPLOYMENT'||maySeeMonth(user,month));
+    return visible(user,row.org) && (row.calculation_source===QUARTER_GOALS||
+      row.months.every(month=>month.state==='OUT_OF_EMPLOYMENT'||maySeeMonth(user,month)));
   }
 
   function mayEditCoefficient(user, row) {
@@ -240,10 +256,10 @@ export function reports(api) {
     return selected;
   }
 
-  function currentMonthRows(month, employee = null) {
-    const snapshots=onePerEmployee(periods.currentSnapshots(month,employee));
+  function currentMonthRows(month, employee = null, includeArchivedBrands = false) {
+    const snapshots=onePerEmployee(periods.currentSnapshots(month,employee,includeArchivedBrands));
     const states=new Map(periods.monthStates(month).map(state=>[state.brand_id,state.status]));
-    const live=workingRows(month,employee).filter(row=>!snapshots.has(row.employee_id) && states.get(row.org.brand_id)!=='LOCKED');
+    const live=workingRows(month,employee).filter(row=>!snapshots.has(row.employee_id) && states.get(row.org.brand_id)==='OPEN');
     return [...snapshots.values(),...live];
   }
 
@@ -282,7 +298,7 @@ export function reports(api) {
   function monthly(user, value, query = {}) {
     validateQuery(query,[...MONTH_FILTERS,'month','publication_version'],['full_name','kpi_pct','bonus_pct']);
     requirePeriod('month',value);
-    const brands=selectedBrands(user,query.brand_id,true);
+    const brands=selectedBrands(user,query.brand_id,true,query.publication_version!==undefined);
     const release=requestedPublication('month',user,value,query.publication_version,brands);
     const eligible=(release?savedRows('month',release.id):currentMonthRows(value)).filter(row=>brands.includes(row.org?.brand_id)&&maySeeMonth(user,row));
     const filtered=sortRows(filterRows(eligible,query,MONTH_FILTERS),query.ordering);
@@ -295,52 +311,42 @@ export function reports(api) {
   function monthlyEmployee(user, month, key) {
     requirePeriod('month',month);
     const employee=api.get('SELECT id FROM employees WHERE employee_key=?',key);
-    const row=employee && currentMonthRows(month,employee.id)[0];
+    const row=employee?currentMonthRows(month,employee.id)[0]:periods.currentSnapshots(month).find(snapshot=>snapshot.employee_key===key);
     if (!row || !maySeeMonth(user,row)) api.fail(404,'EMPLOYEE_NOT_FOUND','Сотрудник периода не найден.');
     return monthRow(user,row);
   }
 
   function buildQuarter(value) {
-    const months=quarterMonths(value).map(month=>({month,rows:onePerEmployee(currentMonthRows(month)),states:new Map(periods.monthStates(month).map(state=>[state.brand_id,state]))}));
-    const employees=new Set(months.flatMap(item=>[...item.rows.keys()]));
+    const months=quarterMonths(value).map(month=>({month,rows:onePerEmployee(currentMonthRows(month,null,true)),states:new Map(periods.monthStates(month).map(state=>[state.brand_id,state]))}));
     const coefficients=new Map(api.all('SELECT employee_id,coefficient_pct,version FROM quarter_coefficients WHERE quarter=?',value).map(row=>[row.employee_id,row]));
     const baselines=new Map(api.all('SELECT employee_id,payload FROM excel_kpi_baselines WHERE period=?',value).map(row=>[row.employee_id,JSON.parse(row.payload)]));
-    const today=api.today();
-    const positions=new Map(api.all(`SELECT e.id,e.position,a.team_id FROM employees e
-      JOIN assignments a ON a.id=(SELECT id FROM assignments WHERE employee_id=e.id AND effective_from<=? ORDER BY effective_from DESC LIMIT 1)`,today).map(row=>[row.id,row]));
-    const result=[];
-    for (const employee of employees) {
-      const records=months.map(item=>item.rows.get(employee)??null);
-      const last=records.findLast(Boolean);
-      const current=positions.get(employee);
-      const recorded=records.findLast(row=>row?.org?.team_id===last.org?.team_id && row?.position!=null);
-      const position=current && current.team_id===last.org?.team_id?current.position:recorded?.position??null;
-      const complete=records.every(row=>!row || row.readiness==='READY');
-      const numerator=records.reduce((sum,row)=>sum+rawUnits(row),0n);
-      const source=baselines.get(employee);
-      const coefficient=coefficients.get(employee);
-      const excelBaseline=Boolean(source && records.every(row=>row?.excel_result));
-      const excel_result=excelBaseline&&!coefficient;
-      const monthRows=records.map((row,index)=>{
-        const {month,states}=months[index];
+    return api.quarterGoals.calculationRows(value).map(({goal_raw_units,...goals})=>{
+      const source=baselines.get(goals.employee_id);
+      const rate=source?.bonus_rate_pct??'20.00';
+      const raw=BigInt(goal_raw_units);
+      const monthRows=months.map(({month,rows,states})=>{
+        const row=rows.get(goals.employee_id);
         if (!row) {
-          const state=states.get(last.org.brand_id);
-          return {month,state:'OUT_OF_EMPLOYMENT',kpi_pct:'0.00',publication_id:state?.current_publication_id??null,publication_version:state?.publication_version??null};
+          const state=states.get(goals.org.brand_id);
+          return {month,state:'OUT_OF_EMPLOYMENT',kpi_pct:null,publication_id:state?.current_publication_id??null,publication_version:state?.publication_version??null};
         }
         const state=row.status==='LOCKED'?'LOCKED':row.readiness==='READY'?'CURRENT':'INCOMPLETE';
         return {...publicRow(row),state,...(state==='INCOMPLETE'&&!row.excel_result?{kpi_pct:null,bonus_pct:null}:{})};
       });
-      result.push(quarterlyBonus({quarter:value,employee_id:employee,employee_key:last.employee_key,full_name:last.full_name,position,
-        org:last.org,category:last.category,attribution_date:last.attribution_date,months:monthRows,kpi_raw_units:String(numerator),
-        kpi_pct:complete?percent(numerator,QUARTER_UNITS):null,bonus_rate_pct:'20.00',bonus_pct:complete?percent(numerator*20n,3n*KPI_SCALE):null,
-        status:'PROVISIONAL',publication_version:null,calc_version:FORMULA,
-        ...(source?{excel_result,excel_kpi_pct:source.kpi_pct,coefficient_pct:source.coefficient_pct}:{}),
-        ...(excelBaseline?{kpi_pct:source.kpi_pct,kpi_raw_units:String(hundredths(source.kpi_pct??'0.00')*QUARTER_UNITS),
-          bonus_rate_pct:source.bonus_rate_pct,bonus_pct:source.accrued_bonus_pct,accrued_bonus_pct:source.accrued_bonus_pct,
-          final_bonus_pct:source.final_bonus_pct}:{}),
-      },coefficient));
-    }
-    return result;
+      return quarterlyBonus({...goals,months:monthRows,kpi_raw_units:String(3n*raw),bonus_rate_pct:rate,
+        bonus_pct:goals.kpi_pct===null?null:percent(raw*hundredths(rate),KPI_SCALE*100n),
+        status:'PROVISIONAL',publication_version:null,calc_version:FORMULA,calculation_source:QUARTER_GOALS,
+        ...(source?{excel_kpi_pct:source.kpi_pct,coefficient_pct:source.coefficient_pct}:{}),
+      },coefficients.get(goals.employee_id));
+    });
+  }
+
+  function quarterRow(user,row) {
+    const calculation_source=row.calculation_source??MONTHLY_LEGACY;
+    return {...publicRow(row),calculation_source,
+      ...(calculation_source===QUARTER_GOALS?{months:row.months.map(month=>
+        month.state==='OUT_OF_EMPLOYMENT'||maySeeMonth(user,month)?month:{month:month.month,state:'UNAVAILABLE',kpi_pct:null})}:{}),
+    };
   }
 
   function currentQuarterRows(value,states) {
@@ -354,7 +360,7 @@ export function reports(api) {
   function quarterly(user, value, query = {}) {
     validateQuery(query,[...QUARTER_FILTERS,'quarter','publication_version'],QUARTER_ORDERINGS);
     requirePeriod('quarter',value);
-    const brands=selectedBrands(user,query.brand_id,true);
+    const brands=selectedBrands(user,query.brand_id,true,query.publication_version!==undefined);
     const release=requestedPublication('quarter',user,value,query.publication_version,brands);
     const states=quarterStates(value,brands);
     const eligible=(release?savedRows('quarter',release.id):currentQuarterRows(value,quarterStates(value)))
@@ -365,7 +371,7 @@ export function reports(api) {
     const summary={eligible_count:filtered.length,ready_count,blocker_count:filtered.length-ready_count,...averages(filtered,QUARTER_UNITS),
       avg_accrued_bonus_pct:averagePercent(filtered,'accrued_bonus_pct'),avg_final_bonus_pct:averagePercent(filtered,'final_bonus_pct')};
     return {period:value,quarter:value,...releaseMetadata('quarter',release,states),summary,counters:summary,
-      rows:filtered.map(row=>({...publicRow(row),can_edit_coefficient:!release&&mayEditCoefficient(user,row)}))};
+      rows:filtered.map(row=>({...quarterRow(user,row),can_edit_coefficient:!release&&mayEditCoefficient(user,row)}))};
   }
 
   function changeCoefficient(ctx) {
@@ -392,8 +398,8 @@ export function reports(api) {
       updated_by=excluded.updated_by,reason=excluded.reason`,quarter,row.employee_id,next.coefficient_pct,next.version,api.now(),ctx.user.id,storedReason);
     ctx.audit('QUARTER_COEFFICIENT_CHANGED','quarter_coefficient',row.employee_id,{quarter,brand_id:row.org.brand_id,
       coefficient_pct:{from:previous.coefficient_pct,to:next.coefficient_pct}},storedReason,
-      [row.org.brand_id,...row.months.map(month=>month.org?.brand_id)]);
-    return ctx.reply({...publicRow(quarterlyBonus({...row,excel_result:false},next)),can_edit_coefficient:true},200,{ETag:api.etag(next.version)});
+      [row.org.brand_id,...(row.calculation_source===QUARTER_GOALS?[]:row.months.map(month=>month.org?.brand_id))]);
+    return ctx.reply({...quarterRow(ctx.user,quarterlyBonus({...row,excel_result:false},next)),can_edit_coefficient:true},200,{ETag:api.etag(next.version)});
   }
 
   function scopedMonth(value, brand, user) {
@@ -405,23 +411,11 @@ export function reports(api) {
     const state=scopedMonth(value,brand,user);
     const rows=currentMonthRows(value).filter(row=>row.org.brand_id===state.brand_id && maySeeMonth(user,row));
     const summary=counters(rows);
-    return {...state,...summary,brand_summary:[{...state,...summary}], rows:rows.map(row=>monthRow(user,row)),etag:readinessTag(state)};
+    return {...state,...summary,brand_summary:[{...state,...summary}], rows:rows.map(row=>monthRow(user,row)),etag:readinessTag(state,rows)};
   }
 
   function nextVersion(kind,value) {
     return api.get(`SELECT COALESCE(MAX(version),0)+1 AS version FROM ${kind}_publications WHERE ${kind}=?`,value).version;
-  }
-
-  function quarterLinks(source,rows) {
-    const links=new Map();
-    const add=(month,brand_id,publication_id,publication_version)=>{
-      links.set(`${month}|${brand_id}`,{month,brand_id,publication_id,publication_version});
-    };
-    for (const state of source) add(state.month,state.brand_id,state.current_publication_id,state.publication_version);
-    for (const row of rows) for (const month of row.months) {
-      if (month.state==='LOCKED') add(month.month,month.org.brand_id,month.publication_id,month.publication_version);
-    }
-    return [...links.values()].sort((left,right)=>left.month.localeCompare(right.month)||left.brand_id.localeCompare(right.brand_id));
   }
 
   function quarterReadiness(quarter, requestedBrand, user) {
@@ -430,16 +424,18 @@ export function reports(api) {
     const release=publication('quarter',periods.quarterRelease(quarter,brand_id));
     const source=quarterMonths(quarter).map(month=>periods.brandMonth(month,brand_id)??{month,status:'NOT_CREATED'});
     const months=source.map(({month,status,publication_version=null})=>({month,status,publication_version}));
-    const allMonthsLocked=source.every(month=>month.status==='LOCKED' && month.current_publication_id);
-    const rows=allMonthsLocked&&!release
-      ? buildQuarter(quarter).filter(row=>row.org.brand_id===brand_id).sort((a,b)=>a.employee_id.localeCompare(b.employee_id))
-      : [];
-    const blockers=rows.filter(row=>row.months.some(month=>!['LOCKED','OUT_OF_EMPLOYMENT'].includes(month.state)));
+    const rows=(release?savedRows('quarter',release.id):currentQuarterRows(quarter,quarterStates(quarter)))
+      .filter(row=>row.org.brand_id===brand_id).sort((a,b)=>a.employee_id.localeCompare(b.employee_id));
+    const blockers=release?[]:rows.filter(row=>row.readiness!=='READY');
+    const calculation_source=release?(rows[0]?.calculation_source??MONTHLY_LEGACY):QUARTER_GOALS;
     const latest=api.get('SELECT MAX(version) AS version FROM quarter_publications WHERE quarter=? AND (brand_id=? OR brand_id IS NULL)',quarter,brand_id).version;
-    const etag=api.etag(`quarter:${api.hash(JSON.stringify([quarter,brand_id,release?.id,latest,source,rows]))}`);
+    const etag=api.etag('quarter:'+api.hash(JSON.stringify([quarter,brand_id,release?.id,latest,rows.map(({months,...row})=>row)])));
     const summary={quarter,brand_id,status:release?'FINAL':'PROVISIONAL',publication_id:release?.id??null,publication_version:release?.version??null,
-      can_close:!release&&allMonthsLocked&&!blockers.length,months,blocker_count:blockers.filter(row=>maySeeQuarter(user,row)).length,etag};
-    return { summary, source, rows };
+      calculation_source,can_close:!release&&!!rows.length&&!blockers.length,months,
+      eligible_count:rows.length,ready_count:rows.length-blockers.length,blocker_count:blockers.length,
+      blockers:blockers.map(({employee_key,full_name,total_weight_pct,missing_fact_count,goal_issues})=>
+        ({employee_key,full_name,total_weight_pct,missing_fact_count,goal_issues})),etag};
+    return { summary, rows };
   }
 
   function invalidateQuarters(value,source) {
@@ -475,13 +471,15 @@ export function reports(api) {
   function listPublications(kind,value,user,query) {
     validateQuery(query,['brand_id'],['version','published_at']);
     requirePeriod(kind,value);
-    const brands=selectedBrands(user,query.brand_id);
+    const brands=selectedBrands(user,query.brand_id,false,true);
+    const archived=api.access.isAdmin(user)&&query.brand_id&&!api.get('SELECT id FROM brands WHERE id=?',query.brand_id);
     const mayIdentify=api.access.assignedBrands(user);
     const states=kind==='month'?periods.monthStates(value,brands):quarterStates(value,brands);
     const current=new Set(states.map(state=>state.current_publication_id));
     const order=['version','published_at'].includes(query.ordering)?'ASC':'DESC';
     const records=api.all(`SELECT * FROM ${kind}_publications WHERE ${kind}=? ORDER BY version ${order}`,value)
-      .filter(record=>brands.length&&(!record.brand_id||brands.includes(record.brand_id))).map(record=>({
+      .filter(record=>brands.length&&(record.brand_id?brands.includes(record.brand_id):!archived ||
+        api.get(`SELECT 1 FROM ${kind}_results WHERE publication_id=? AND json_extract(payload,'$.org.brand_id')=? LIMIT 1`,record.id,query.brand_id))).map(record=>({
         ...record,
         ...(kind==='quarter'?{months:JSON.parse(record.months).filter(link=>mayIdentify===null||link.brand_id&&mayIdentify.includes(link.brand_id))}:{}),
         ...(kind==='month'&&mayIdentify!==null&&!record.brand_id?{approval_reference:null,approval_export_id:null,source_etag:null}:{}),
@@ -499,7 +497,18 @@ export function reports(api) {
     getReadinessTag:(value,brand,user)=>readinessTag(scopedMonth(value,brand,user))};
   api.route('GET','/months/',ctx=>api.access.isEmployee(ctx.user)?api.domain.ownTaskMonths(ctx.user,ctx.query):
     listPeriods('month',ctx.user,ctx.query),{employee:true});
-  api.route('GET','/quarters/',ctx=>listPeriods('quarter',ctx.user,ctx.query));
+  api.route('GET','/quarters/',ctx=>api.access.isEmployee(ctx.user)?api.quarterGoals.ownPeriods(ctx.user,ctx.query):
+    listPeriods('quarter',ctx.user,ctx.query),{employee:true});
+  api.route('POST','/quarters/',ctx=>api.tx(()=>{
+    if (!api.access.hasUpload(ctx.user)) api.fail(403,'FORBIDDEN','Назначьте HR хотя бы один бренд.');
+    const {quarter}=ctx.body;
+    if (typeof quarter!=='string'||!QUARTER.test(quarter)) api.fail(400,'INVALID_PERIOD','Укажите квартал в формате ГГГГ-Q1…ГГГГ-Q4.');
+    if (getQuarter(quarter)) api.fail(409,'QUARTER_EXISTS','Квартал уже создан.');
+    api.run('INSERT INTO quarters(quarter) VALUES(?)',quarter);
+    const brands=quarterStates(quarter,selectedBrands(ctx.user));
+    ctx.audit('QUARTER_CREATED','period_quarter',quarter,{quarter},null,brands.map(row=>row.brand_id));
+    return ctx.reply({quarter,status:'PROVISIONAL',version:1,publication_version:null,brands,months:quarterMonths(quarter)},201);
+  }),HR);
   api.route('POST','/months/',ctx=>api.tx(()=>{
     if (!api.access.hasUpload(ctx.user)) api.fail(403,'FORBIDDEN','Назначьте HR хотя бы один бренд.');
     const {month}=ctx.body;
@@ -531,14 +540,14 @@ export function reports(api) {
     const value=ctx.params.month;
     const state=scopedMonth(value,ctx.body.brand_id,ctx.user), brand=state.brand_id;
     if (state.status!=='OPEN') api.fail(409,'MONTH_LOCKED','Месяц бренда уже закрыт.');
-    const source=readinessTag(state);
+    const rows=currentMonthRows(value).filter(row=>row.org.brand_id===brand);
+    const source=readinessTag(state,rows);
     api.requireMatch(source,ctx.match);
     const {approval_export_id:exportId,approval_date:date,approval_reference:reference=null}=ctx.body;
     if (typeof exportId!=='string'||!exportId.trim()) api.fail(400,'APPROVAL_EXPORT_REQUIRED','Укажите идентификатор выгрузки на согласование.');
     const dateObject=typeof date==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(date)?new Date(`${date}T00:00:00Z`):null;
     if (!dateObject||!Number.isFinite(dateObject.getTime())||dateObject.toISOString().slice(0,10)!==date||date.startsWith('0000')) api.fail(400,'APPROVAL_DATE_INVALID','Укажите дату согласования в формате ГГГГ-ММ-ДД.');
     if (reference!==null&&(typeof reference!=='string'||reference.length>500)) api.fail(400,'APPROVAL_REFERENCE_INVALID','Реквизиты согласования должны содержать до 500 символов.');
-    const rows=currentMonthRows(value).filter(row=>row.org.brand_id===brand);
     const job=api.get("SELECT status,options,source_etag,counts FROM workbook_jobs WHERE id=? AND kind='SUMMARY_EXPORT'",exportId);
     const options=job?JSON.parse(job.options):{};
     if (job?.status!=='COMPLETED'||job.source_etag!==source||options.approval!==true||options.month!==value||options.brand_id!==brand||options.publication_version!=null||Object.keys(options.filters??{}).length||JSON.parse(job.counts).total!==rows.length) {
@@ -568,7 +577,8 @@ export function reports(api) {
     periods.setBrandMonth(state,'OPEN');
     invalidateQuarters(quarter,state);
     ctx.audit('PERIOD_REOPENED','period_month',value,{brand_id:brand,status:{from:'LOCKED',to:'OPEN'},previous_publication_id:state.current_publication_id},reason.trim(),[brand]);
-    return ctx.reply({month:value,brand_id:brand,status:'OPEN',previous_publication_id:state.current_publication_id,quarter,quarter_status:'PROVISIONAL'},200,{ETag:readinessTag(periods.brandMonth(value,brand))});
+    const quarter_status=periods.quarterRelease(quarter,brand)?'FINAL':'PROVISIONAL';
+    return ctx.reply({month:value,brand_id:brand,status:'OPEN',previous_publication_id:state.current_publication_id,quarter,quarter_status},200,{ETag:readinessTag(periods.brandMonth(value,brand))});
   }),HR);
 
   api.route('GET','/quarters/:quarter/readiness/',ctx=>{
@@ -578,18 +588,17 @@ export function reports(api) {
   },HR);
 
   api.route('POST','/quarters/:quarter/lock/',ctx=>api.tx(()=>{
-    const {summary,source,rows}=quarterReadiness(ctx.params.quarter,ctx.body.brand_id,ctx.user);
+    const {summary,rows}=quarterReadiness(ctx.params.quarter,ctx.body.brand_id,ctx.user);
     const {quarter,brand_id,etag}=summary;
     if (summary.status==='FINAL') api.fail(409,'QUARTER_LOCKED','Квартал бренда уже закрыт.');
     api.requireMatch(etag,ctx.match);
-    if (!summary.can_close) api.fail(409,'QUARTER_INCOMPLETE','Для закрытия квартала должны быть закрыты все месяцы, от которых он зависит.');
+    if (!summary.can_close) api.fail(409,'QUARTER_INCOMPLETE','Заполните факты и доведите сумму весов квартальных целей каждого сотрудника до 100%.',{blockers:summary.blockers});
 
     const version=nextVersion('quarter',quarter), id=api.id();
-    const links=quarterLinks(source,rows);
-    api.run('INSERT INTO quarter_publications(id,quarter,brand_id,version,created_at,months) VALUES (?,?,?,?,?,?)',id,quarter,brand_id,version,api.now(),JSON.stringify(links));
+    api.run('INSERT INTO quarter_publications(id,quarter,brand_id,version,created_at,months) VALUES (?,?,?,?,?,?)',id,quarter,brand_id,version,api.now(),'[]');
     for (const row of rows) api.run('INSERT INTO quarter_results(publication_id,employee_id,payload) VALUES (?,?,?)',id,row.employee_id,JSON.stringify({...row,status:'FINAL',publication_version:version}));
     periods.setQuarterRelease(quarter,brand_id,id);
-    ctx.audit('QUARTER_PUBLISHED','period_quarter',quarter,{brand_id,publication_id:id,publication_version:version,months:links},null,[brand_id,...links.map(link=>link.brand_id)]);
+    ctx.audit('QUARTER_PUBLISHED','period_quarter',quarter,{brand_id,publication_id:id,publication_version:version,calculation_source:QUARTER_GOALS},null,[brand_id]);
     const {summary:closed}=quarterReadiness(quarter,brand_id,ctx.user);
     return ctx.reply(closed,200,{ETag:closed.etag});
   }),HR);
@@ -610,6 +619,14 @@ export function reports(api) {
 
   api.route('GET','/months/:month/publications/',ctx=>listPublications('month',ctx.params.month,ctx.user,ctx.query),HR);
   api.route('GET','/quarters/:quarter/publications/',ctx=>listPublications('quarter',ctx.params.quarter,ctx.user,ctx.query),HR);
+  api.route('GET','/reports/archived-brands/',ctx=>api.page(api.all(`SELECT b.* FROM archived_report_brands b
+    WHERE NOT EXISTS (SELECT 1 FROM brands live WHERE live.id=b.id) AND
+    (EXISTS (SELECT 1 FROM month_publications p WHERE p.brand_id=b.id) OR EXISTS (SELECT 1 FROM quarter_publications p WHERE p.brand_id=b.id)
+    OR EXISTS (SELECT 1 FROM archived_month_releases r WHERE r.brand_id=b.id)
+    OR EXISTS (SELECT 1 FROM month_results r JOIN month_publications p ON p.id=r.publication_id
+      WHERE p.brand_id IS NULL AND json_extract(r.payload,'$.org.brand_id')=b.id)
+    OR EXISTS (SELECT 1 FROM quarter_results r JOIN quarter_publications p ON p.id=r.publication_id
+      WHERE p.brand_id IS NULL AND json_extract(r.payload,'$.org.brand_id')=b.id)) ORDER BY b.code,b.id`),ctx.query),{admin:true});
   api.route('PATCH','/quarters/:quarter/employees/:employee_key/coefficient/',ctx=>api.tx(()=>changeCoefficient(ctx)),HR);
   api.route('GET', '/reports/monthly/', ctx => paged(monthly(ctx.user, ctx.query.month, ctx.query), ctx.query));
   api.route('GET', '/reports/quarterly/', ctx => paged(quarterly(ctx.user, ctx.query.quarter, ctx.query), ctx.query));

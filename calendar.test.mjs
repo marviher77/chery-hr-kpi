@@ -10,7 +10,9 @@ test('Employee task links retain year, quarter and employee through the December
   assert.deepEqual(quarterMonths(january),['2027-01','2027-02','2027-03']);
   for (const quarter of [december,january]) {
     const route=tasksRoute({quarter,employeeKey,employeeId});
-    assert.deepEqual(parseTaskRoute(route.split('?')[1]),{quarter,employeeKey,employeeId});
+    assert.deepEqual(parseTaskRoute(route.split('?')[1]),{quarter,quarterView:'goals',employeeKey,employeeId});
+    const monthly = tasksRoute({quarter,quarterView:'months',employeeKey,employeeId});
+    assert.deepEqual(parseTaskRoute(monthly.split('?')[1]),{quarter,quarterView:'months',employeeKey,employeeId});
   }
   assert.equal(parseTaskRoute('year=2027&quarter=5').quarter,'');
   assert.equal(parseTaskRoute('year=26&quarter=1').quarter,'');

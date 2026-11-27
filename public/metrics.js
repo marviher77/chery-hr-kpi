@@ -22,8 +22,8 @@ export function kpiTone(value) {
   return compareDecimal(value, 80) >= 0 ? 'kpi-mid' : 'kpi-low';
 }
 
-export function weightTone(value) {
-  const comparison = compareDecimal(value, 100);
+export function weightTone(value, { target = 100 } = {}) {
+  const comparison = compareDecimal(value, target);
   if (comparison === null) return '';
   return comparison === 0 ? 'weight-full' : 'weight-alert';
 }

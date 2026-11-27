@@ -25,7 +25,11 @@ export function bootstrap(api, { demo, bootstrapEmail, bootstrapPassword, allowD
   const base = ['JELAND','TENET','ESTEO','TENET PLUS'];
   api.tx(() => {
     if (demo || !api.get("SELECT value FROM settings WHERE key='prepared_workbook'")) {
-      for (const name of base) api.run('INSERT OR IGNORE INTO brands(id,code,name) VALUES (?,?,?)',api.id(),name.replace(' ','_'),name);
+      for (const name of base) {
+        const code=name.replace(' ','_');
+        api.run(`INSERT OR IGNORE INTO brands(id,code,name) SELECT ?,?,? WHERE NOT EXISTS
+          (SELECT 1 FROM archived_report_brands WHERE code=?)`,api.id(),code,name,code);
+      }
     }
     if (demo) renameLegacyDemoAccounts(api);
     const existing = api.get('SELECT id FROM users LIMIT 1');

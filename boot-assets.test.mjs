@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { createApp } from './server.mjs';
 
 test('The HTTP server delivers the browser entry point and every imported module', async t => {
@@ -45,4 +47,31 @@ test('The HTTP server delivers the browser entry point and every imported module
   }
   assert.ok([...visited].some(url => url.endsWith('/ui-en.js')));
   assert.ok([...visited].some(url => url.endsWith('/errors-en.js')));
+});
+
+test('The startup fallback replaces the loading message when modules fail or stall', () => {
+  const startup = readFileSync(new URL('./public/startup.js', import.meta.url), 'utf8');
+  for (const scenario of ['error', 'timeout', 'unsupported']) {
+    const status = { textContent: 'Загрузка HR KPI…' };
+    const help = { hidden: true };
+    let moduleError, timedOut;
+    const entry = { addEventListener(event, handler) { assert.equal(event, 'error'); moduleError = handler; } };
+    if (scenario !== 'unsupported') entry.noModule = false;
+    const ids = { 'boot-status': status, 'boot-help': help, 'app-entry': entry };
+    runInNewContext(startup, {
+      document: { getElementById: id => ids[id] },
+      window: { setTimeout(handler) { timedOut = handler; return 1; }, clearTimeout() {} },
+    });
+    if (scenario === 'error') {
+      moduleError();
+      timedOut();
+      assert.match(status.textContent, /не смог загрузить файлы/);
+    } else if (scenario === 'timeout') {
+      timedOut();
+      assert.match(status.textContent, /не завершил запуск/);
+    } else {
+      assert.match(status.textContent, /современном браузере/);
+    }
+    assert.equal(help.hidden, false);
+  }
 });
